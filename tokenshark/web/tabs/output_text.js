@@ -6,10 +6,81 @@ import { samplerMax, startRun } from '../ui/run.js'
 import { renderTab } from '../ui/tabs.js'
 import { saveRunCache } from './kv.js'
 
+function copyText(text, label = 'Copied to clipboard') {
+  navigator.clipboard.writeText(text || '').then(() => toast(label)).catch(() => {
+    const ta = el('textarea', { value: text || '', style: 'position:fixed;opacity:0' })
+    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove()
+    toast(label)
+  })
+}
+
+export function fullTranscriptOf(run) {
+  const pr = run?.plan?.params || {}
+  const turns = conversationOf(run)
+  const parts = []
+  if (pr.system) parts.push(`### System\n\`\`\`text\n${pr.system}\n\`\`\``)
+  turns.forEach(m => {
+    const title = m.role === 'user' ? 'User' : m.role === 'assistant' ? 'Assistant' : m.role
+    parts.push(`### ${title}\n\`\`\`text\n${m.content || ''}\n\`\`\``)
+  })
+  return parts.join('\n\n')
+}
+
+export function openChatModal(run = S.run) {
+  if (!run) return
+  let dlg = document.getElementById('dlg-chat-view')
+  if (dlg) dlg.remove()
+  dlg = el('dialog', { id: 'dlg-chat-view', style: 'width:min(780px, 92vw);max-height:86vh;padding:16px 18px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--fg)' })
+  const pr = run.plan?.params || {}
+  const turns = conversationOf(run)
+  const head = el('div', { className: 'row', style: 'justify-content:space-between;margin-bottom:10px' })
+  const headBtns = el('div', { className: 'row', style: 'margin:0' })
+  headBtns.append(
+    btn('Copy All (Markdown)', () => copyText(fullTranscriptOf(run), 'Copied full Markdown transcript'), 'mini primary'),
+    btn('Close ✕', () => dlg.close(), 'mini'),
+  )
+  head.append(
+    el('h3', { style: 'margin:0', textContent: `Chat Transcript · Run ${run.id} (${run.model_id || S.info?.model_id || ''})` }),
+    headBtns,
+  )
+  dlg.appendChild(head)
+
+  const body = el('div', { style: 'display:flex;flex-direction:column;gap:10px;max-height:68vh;overflow-y:auto;padding-right:4px' })
+  const allMsgs = [...(pr.system ? [{ role: 'system', content: pr.system }] : []), ...turns]
+  allMsgs.forEach(m => {
+    const card = el('div', { className: `turn ${m.role}${m.answer ? ' answer' : ''}`, style: 'padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel2)' })
+    const top = el('div', { className: 'row', style: 'justify-content:space-between;margin:0 0 6px 0' })
+    top.append(
+      el('b', { style: 'text-transform:uppercase;font-size:11px;letter-spacing:0.05em', textContent: m.role }),
+      btn('Copy', () => copyText(m.content || '', `Copied ${m.role} text`), 'mini'),
+    )
+    const pre = el('pre', { style: 'margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13px;line-height:1.5;user-select:text', textContent: m.content || '' })
+    card.append(top, pre)
+    body.appendChild(card)
+  })
+  dlg.appendChild(body)
+  document.body.appendChild(dlg)
+  dlg.showModal()
+}
+
 // ---------- text output + step-in alternatives
 export function renderTextOut(p) {
   const o = S.run.outputs
-  p.appendChild(el('div', { className: 'small' }, `${o.tokens.length} tokens · ${o.prefix_tokens ? `${o.prefix_tokens} imported KV tokens in front · ` : ''}read ${o.gb_read} GB of weights · click a token for the alternatives the model weighed`))
+  const pr = S.run.plan?.params || {}
+  const replyText = (pr.prefill || '') + (o.text || '')
+  const topBar = el('div', { className: 'row', style: 'justify-content:space-between;align-items:center' })
+  const actBar = el('span', { className: 'row', style: 'margin:0' })
+  actBar.append(
+    btn('Chat view', () => openChatModal(S.run), 'mini primary'),
+    btn('Copy reply', () => copyText(replyText, 'Copied assistant reply'), 'mini'),
+    btn('Copy prompt', () => copyText(pr.prompt || '', 'Copied user prompt'), 'mini'),
+    btn('Copy Markdown', () => copyText(fullTranscriptOf(S.run), 'Copied full chat as Markdown'), 'mini'),
+  )
+  topBar.append(
+    el('span', { className: 'small' }, `${o.tokens.length} tokens · ${o.prefix_tokens ? `${o.prefix_tokens} imported KV tokens in front · ` : ''}read ${o.gb_read} GB of weights · click a token for the alternatives the model weighed`),
+    actBar,
+  )
+  p.appendChild(topBar)
   renderTokens(p, false)
   appendBox(p)
   conversationBox(p)
@@ -45,7 +116,12 @@ function conversationBox(p) {
   if (S.run.status && !['done', 'cancelled'].includes(S.run.status)) return
   const turns = conversationOf(S.run)
   const box = el('div', { className: 'kvbox' }, `<h4>Conversation (${turns.length} turns)${S.run.plan?.params?.use_chat_template ? '' : ' <span class="small">- chat template is off: earlier turns are fed as plain “User: … / Assistant: …” lines</span>'}</h4>`)
-  turns.forEach(m => box.appendChild(el('div', { className: `turn ${m.role}${m.answer ? ' answer' : ''}` }, `<b>${m.role}</b> ${esc(m.content) || '<i class="small">(empty)</i>'}`)))
+  turns.forEach(m => {
+    const row = el('div', { className: `turn ${m.role}${m.answer ? ' answer' : ''}`, style: 'display:flex;justify-content:space-between;align-items:flex-start;gap:8px' })
+    const txt = el('div', { style: 'white-space:pre-wrap;user-select:text;flex:1' }, `<b>${m.role}</b> ${esc(m.content) || '<i class="small">(empty)</i>'}`)
+    row.append(txt, btn('Copy', () => copyText(m.content || '', `Copied ${m.role} turn`), 'mini ghost'))
+    box.appendChild(row)
+  })
   const ta = el('textarea', { rows: 2, placeholder: 'Your next message…', value: S.followup || '' })
   ta.oninput = () => { S.followup = ta.value }
   const push = (text, run) => {

@@ -44,7 +44,7 @@ class Stepper:
         if ctx_hook:
             ctx_hook(ctx)
         ctx.token_ranges = {"prompt": range(0, len(prompt_ids)), "prefill": range(len(prompt_ids), self.n_in),
-                            "generated": range(self.n_in, planned)}
+                            "input": range(0, self.n_in), "generated": range(self.n_in, planned)}
         ctx.capture = True
         # Side-branch fork specs grouped by schedule position
         forks_by_pos: dict[int, list] = {}

@@ -11,12 +11,14 @@
   <div class="brand">Tokenshark</div>
   <select id="model" title="Model"></select>
   <button id="add-model" class="mini" title="Add a model from Hugging Face or a local folder">+</button>
-  <label class="inline" title="Where weights live. disk = stream one layer at a time (runs 70B on small machines, slowly).">Weights
+  <label class="inline" title="Where model weights are stored in memory:&#10;• auto: all in GPU VRAM if it fits, otherwise all in system RAM&#10;• all in GPU VRAM: fastest, requires full model to fit in VRAM&#10;• all in System RAM: keeps all weights in RAM and streams each block to GPU&#10;• stream from disk: reads each block from SSD on the fly (slowest, lowest RAM)">Weights
     <select id="policy">
-      <option value="auto">auto</option><option value="device">all on GPU/CPU</option>
-      <option value="cpu">RAM → device per layer</option><option value="disk">stream from disk</option>
+      <option value="auto">auto (VRAM → RAM → disk)</option>
+      <option value="device">all in GPU VRAM (fastest)</option>
+      <option value="cpu">all in System RAM (stream → GPU)</option>
+      <option value="disk">stream from disk (lowest RAM)</option>
     </select></label>
-  <label class="inline" title="Keep the first N blocks resident on the device even when streaming">keep <input id="keep" type="number" value="0" min="0" style="width:52px"></label>
+  <label class="inline" title="Pin the first N transformer blocks permanently in GPU VRAM when using System RAM or disk">GPU layers <input id="keep" type="number" value="0" min="0" style="width:52px"></label>
   <button id="load" class="primary">Load</button>
   <button id="unload">Unload</button>
   <button id="del-files" class="mini" style="display:none" title="Delete this model's downloaded files">🗑</button>

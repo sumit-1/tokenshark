@@ -31,6 +31,42 @@ try:
 except ImportError:  # optional
     psutil = None
 
+
+def _available_ram_bytes() -> int:
+    if psutil is not None:
+        return int(psutil.virtual_memory().available)
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullAvailPhys)
+        except Exception:
+            pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 8 << 30
+
 _LAYER_RE = re.compile(r"(?:layers|blocks|transformer_blocks)\.(\d+)\.")
 
 
@@ -205,7 +241,7 @@ class WeightStore:
             free, _ = torch.cuda.mem_get_info()
             if need < free:
                 return "device"
-        ram = psutil.virtual_memory().available if psutil else 8 << 30
+        ram = _available_ram_bytes()
         if self.device == "cpu":
             return "device" if need < ram * 0.7 else "disk"
         return "cpu" if need < ram * 0.7 else "disk"

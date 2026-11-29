@@ -68,7 +68,9 @@ export async function pollStatus(loading) {
   $('#stale').style.display = st.stale ? '' : 'none'
   const m = st.model
   const w = m?.weights?.policy ? m.weights : (m?.weights?.unet || m?.weights?.transformer)
-  $('#status').innerHTML = `<b>${esc(st.device)}</b> · ${esc(st.dtype)} · ${m ? `${esc(m.model_id)} · weights ${esc(w?.policy || '')} (${w?.total_gb ?? '?'} GB)` : esc(st.status)}`
+  const polMap = { device: 'in VRAM', cpu: 'in System RAM', disk: 'from disk' }
+  const polDesc = w?.policy ? (polMap[w.policy] || w.policy) + (w.keep_layers ? ` + ${w.keep_layers} GPU layers` : '') : ''
+  $('#status').innerHTML = `<b>${esc(st.device)}</b> · ${esc(st.dtype)} · ${m ? `${esc(m.model_id)} · weights ${esc(polDesc)} (${w?.total_gb ?? '?'} GB)` : esc(st.status)}`
   $('#status').className = 'pill ' + (st.status === 'error' ? 'bad' : st.status === 'ready' ? 'ok' : 'busy')
   if (st.status === 'error') { toast(st.error, 'error'); return }
   if (/^(loading|downloading|locating|copying)/.test(st.status)) {

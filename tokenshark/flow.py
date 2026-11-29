@@ -815,6 +815,9 @@ def parse_index_spec(spec: str | range | list | tuple, n: int, named: dict[str, 
         part = part.strip()
         if not part:
             continue
+        if named and part in named:
+            out += list(named[part])
+            continue
         if ":" in part:
             lhs, rhs = (x.strip() for x in part.split(":", 1))
             if (not lhs or (lhs.lstrip("-").isdigit() and lhs.count("-") <= 1)) and (
