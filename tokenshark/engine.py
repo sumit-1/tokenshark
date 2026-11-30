@@ -188,6 +188,15 @@ def _op(part, iv, ctx, token_dim, idx, nsel, x, full_part=None):
         s_acts = fp[..., torch.tensor(sidx, device=fp.device)].float()
         thresh = float(getattr(iv, "threshold", 0.0) or 0.0)
         drive = torch.relu(s_acts - thresh).sum(dim=-1, keepdim=True)
+        if thresh > 0.0 and token_dim is not None and (getattr(iv, "positions", "all") or "all").strip().lower() not in ("all", "*", ""):
+            latch = ctx.store.setdefault("_wire_latch", {})
+            prev = latch.get(iv.node_id, 0.0)
+            if prev > 0.0:
+                drive = torch.clamp(drive, min=prev)
+            if drive.shape[token_dim] > 1:
+                drive = torch.cummax(drive, dim=token_dim).values
+            if drive.numel() > 0:
+                latch[iv.node_id] = max(prev, float(drive.max().item()))
         strength = float(iv.value if iv.value is not None else 1.0)
         return (part.float() + strength * drive).to(part.dtype)
     if iv.op == "scale":

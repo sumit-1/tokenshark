@@ -196,6 +196,7 @@ class RunStore:
             DEBUG["state"] = {**st.state(), "run_id": run.id}
 
         try:
+            st.fast_run = True
             while True:
                 if run.ctx.pause and not run.ctx.cancel:
                     if st.logits_rows or st.x is not None:

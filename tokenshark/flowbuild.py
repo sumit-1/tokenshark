@@ -488,6 +488,10 @@ class FlowBuilder:
                     self.wire(blk, src_n, tgt_n, **e)
                 elif do in ("kv_override", "block_kv"):
                     self.kv_override(blk if blk is not None else e.pop("blocks", e.pop("layers", "all")), **e)
+                elif do in ("kv_prefix", "kv_import"):
+                    cid = e.pop("cache_id")
+                    lay = blk if blk is not None else e.pop("layers", e.pop("blocks", "all"))
+                    self.kv_prefix(cid, layers=str(lay), **e)
                 elif do in ("replace_system", "append_system", "prepend_system", "replace_user", "append_user", "prepend_user"):
                     getattr(self, do)(e.pop("text", ""), blocks=blk if blk is not None else e.pop("blocks", e.pop("layers", "all")), **e)
                 elif do == "code":

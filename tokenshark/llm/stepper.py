@@ -291,7 +291,9 @@ class Stepper:
             snap = None
         else:
             host_sync()                          # the trace reads this block's captures right away
-            snap = {"pos": p, "layer": sched[p], "node": self.plan.schedule_nodes[p], "top": self._lens_top(self.x),
+            defer_lens = getattr(self, "fast_run", False) and self.w_out.device.type != self.x.device.type
+            top_k = [["", 0, 0.0]] if defer_lens else self._lens_top(self.x)
+            snap = {"pos": p, "layer": sched[p], "node": self.plan.schedule_nodes[p], "top": top_k,
                     "resid_norm": round(float(st["resid"][-1][-1]), 3), "attn_norm": round(float(st["attn"][-1][-1]), 3),
                     "mlp_norm": round(float(st["mlp"][-1][-1]), 3)}
         rows = self.ctx.store.get("attn", {}).get(p)
@@ -304,7 +306,8 @@ class Stepper:
                 snap["attends_to"] = [[int(j), self.ad.tok.piece(tok_list[int(j)]) if int(j) < len(tok_list) else "", round(float(w), 3)]
                                       for w, j in zip(v, i)]
             self.trace.append(snap)
-            self.last_lens[p] = snap["top"][0][0]
+            if snap["top"] and snap["top"][0][0]:
+                self.last_lens[p] = snap["top"][0][0]
         # Check if a side-branch fork at this block triggered an early gate / halt
         gate_halt = self.ctx.store.get("fork_gate_halt")
         if gate_halt:
@@ -426,14 +429,18 @@ class Stepper:
         caps["linear_slots"] = [pp for pp, l in enumerate(plan.schedule) if ad.cfg.is_linear(l)]
         caps["consistent"] = self.x is None
         block_stats = {}
+        missing_lens = [pp for pp in range(len(plan.schedule))
+                        if ctx.store.get("stats", {}).get(pp) and self.last_lens.get(pp) is None and pp in caps["resid_post"]]
+        if missing_lens:
+            batch_h = torch.cat([caps["resid_post"][pp][-1:] for pp in missing_lens], 0).to(ad.device, self.model.dtype)
+            batch_top = self.model.final(batch_h, self.w_out).argmax(-1).tolist()
+            for pp, tid in zip(missing_lens, batch_top):
+                self.last_lens[pp] = ad.tok.piece(int(tid))
         for pp in range(len(plan.schedule)):
             st = ctx.store.get("stats", {}).get(pp)
             if not st:
                 continue
             lens_last = self.last_lens.get(pp)
-            if lens_last is None and pp in caps["resid_post"]:
-                lg = self.model.final(caps["resid_post"][pp][-1:].to(ad.device, self.model.dtype), self.w_out)
-                lens_last = ad.tok.piece(int(lg[0].argmax()))
             block_stats[plan.schedule_nodes[pp]] = {
                 "pos": pp, "layer": plan.schedule[pp],
                 "resid_norm": round(float(torch.cat(st["resid"]).mean()), 3),

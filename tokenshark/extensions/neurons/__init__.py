@@ -447,9 +447,10 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
         layer = schedule[p]
         if layer in getattr(m, "moe_layers", {}):
             return None
-        wd = m.W(f"model.layers.{layer}.mlp.down_proj.weight").float()
+        wd = m.W(f"model.layers.{layer}.mlp.down_proj.weight")
         d_blk = d_dev * m.norm_w(f"model.layers.{layer}.post_feedforward_layernorm.weight").float() if getattr(m, "sandwich", False) else d_dev
-        push = (wd.T @ d_blk).cpu()
+        push = (wd.T @ d_blk.to(wd.dtype)).float().cpu()
+        del wd
         n_take = min(top_n, int(push.shape[0]))
         top = push.topk(n_take)
         idx_list = top.indices.tolist()
@@ -473,6 +474,8 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
 
     if len(blocks) == 1:
         res = search_block(blocks[0], k)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if res is None:
             raise ValueError(f"Block #{blocks[0]} is an MoE block (no single MLP down_proj).")
         return {
@@ -492,6 +495,8 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
         if b_res is not None:
             per_block.append(b_res)
             all_rows.extend(b_res["neurons"])
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     all_rows.sort(key=lambda r: r["push"], reverse=True)
     return {
         "mode": "all_blocks",

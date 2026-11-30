@@ -273,6 +273,12 @@ class Loaded:
         self.lora = None
         if self.info is not None:
             self.info["lora"] = None
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def unload(self):
         self.detach_lora()

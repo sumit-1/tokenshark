@@ -551,8 +551,10 @@ def execute_playbook_step(
         pl_base = compile_flow(fb_base.to_dict(), info)
         pl_iv = compile_flow(iv_flow, info)
         src_iv = resolve_sources(pl_iv, lambda _: {})
+        pr_base = interp.load_prefixes(pl_base, adapter) if pl_base.params.get("prefix_cache") else None
+        pr_iv = interp.load_prefixes(pl_iv, adapter) if pl_iv.params.get("prefix_cache") else None
 
-        runs = adapter.run_batch([pl_base, pl_iv], sources_list=[{}, src_iv])
+        runs = adapter.run_batch([pl_base, pl_iv], prefixes=[pr_base, pr_iv], sources_list=[{}, src_iv])
         base_out = runs[0]["outputs"].get("answer") or runs[0]["outputs"].get("text") or ""
         iv_out = runs[1]["outputs"].get("answer") or runs[1]["outputs"].get("text") or ""
 
@@ -606,7 +608,7 @@ def execute_playbook_step(
         sys_txt = params.get("system", "")
         rx = params.get("match_regex", "")
 
-        plans, srcs, meta = [], [], []
+        plans, prefixes_list, srcs, meta = [], [], [], []
         for group_name, plist in (("test", test_prompts), ("control", ctrl_prompts)):
             for p_txt in plist:
                 for cond_name, use_edits in (("baseline", False), ("intervened", True)):
@@ -618,10 +620,11 @@ def execute_playbook_step(
                         fb.apply_edits(edits)
                     pl = compile_flow(fb.to_dict(), info)
                     plans.append(pl)
+                    prefixes_list.append(interp.load_prefixes(pl, adapter) if pl.params.get("prefix_cache") else None)
                     srcs.append(resolve_sources(pl, lambda _: {}))
                     meta.append((group_name, str(p_txt), cond_name))
 
-        batch_out = adapter.run_batch(plans, sources_list=srcs) if plans else []
+        batch_out = adapter.run_batch(plans, prefixes=prefixes_list, sources_list=srcs) if plans else []
         paired_rows: list[dict] = []
         for i in range(0, len(batch_out), 2):
             g_name, p_txt, _ = meta[i]

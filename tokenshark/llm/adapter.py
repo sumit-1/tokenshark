@@ -405,6 +405,8 @@ class LLMAdapter(LLMAnalysisMixin):
             ov_for_sig[sig] = ovs
 
         out: dict[int, BlockKVCache] = {}
+        max_slot = max(max(s) for s in by_sig.values())
+        items = []
         for sig, slots in by_sig.items():
             ovs = ov_for_sig[sig]
             mod_p = dict(plan.params)
@@ -415,9 +417,24 @@ class LLMAdapter(LLMAnalysisMixin):
                 mod_ids = [self.tok.bos_id or 0]
             positions = [start_pos + i * prompt_scale for i in range(len(mod_ids))]
             tmp_cache = self.new_cache(S_)
+            if not tmp_cache.shared:
+                tmp_cache.shared = self.cfg.kv_sharing(plan.schedule)
+            tmp_cache.add_tokens(mod_ids, positions, "prompt")
             ctx = RunContext(interventions=[])
-            self.model.forward(mod_ids, positions, "prompt", tmp_cache, plan.schedule, ctx, 0,
-                               lambda iv, o, n: [], media=self.media_features(mod_p))
+            x = self.model.inject_media(self.model.embed(mod_ids), mod_ids, self.media_features(mod_p))
+            items.append((slots, ovs, mod_ids, tmp_cache, ctx, x))
+
+        W = self.model.W
+        for p in range(min(S_, max_slot + 1)):
+            l = plan.schedule[p]
+            with W.hold_device():
+                for idx_item in range(len(items)):
+                    slots, ovs, mod_ids, tmp_cache, ctx, x = items[idx_item]
+                    ctx.checkpoint()
+                    x = self.model.block(p, l, x, tmp_cache, ctx, lambda iv: [])
+                    items[idx_item] = (slots, ovs, mod_ids, tmp_cache, ctx, x)
+
+        for slots, ovs, mod_ids, tmp_cache, _, _ in items:
             last_ov = ovs[-1]
             op_summary = " + ".join(o.get("op", "") for o in ovs)
             text_summary = last_ov.get("text", "")
@@ -483,8 +500,7 @@ class LLMAdapter(LLMAnalysisMixin):
         prefixes = prefixes or [None] * len(plans)
         sources_list = sources_list or [{} for _ in plans]
         W = self.model.W
-        with W.hold_device():
-            steppers = [Stepper(self, pl, prefix=pr) for pl, pr in zip(plans, prefixes)]
+        steppers = [Stepper(self, pl, prefix=pr) for pl, pr in zip(plans, prefixes)]
         for st, src in zip(steppers, sources_list):
             if src:
                 st.ctx.sources = src
@@ -505,7 +521,11 @@ class LLMAdapter(LLMAnalysisMixin):
                         if st.bp == min_bp:
                             st.step_block()
             host_sync()
-        return [st.finish() for st in steppers]
+        out = [st.finish() for st in steppers]
+        del steppers
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return out
 
     def _collect(self, ctx, plan, seq, n_prefix):
         host_sync()                              # captures copied asynchronously (engine.to_host) have all landed
