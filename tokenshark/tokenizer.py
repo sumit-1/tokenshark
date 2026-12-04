@@ -9,6 +9,7 @@ from __future__ import annotations
 import gzip
 import html
 import json
+import threading
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -49,6 +50,7 @@ class LLMTokenizer:
         self.eos_token = _tok_str(self.cfg.get("eos_token")) or ("<|eot_id|>" if self.kind == "tiktoken" else None)
         self.bos_id = self.token_to_id(self.bos_token) if self.bos_token else None
         self.eos_id = self.token_to_id(self.eos_token) if self.eos_token else None
+        self.add_bos = self.bos_id is not None and self.cfg.get("add_bos_token") is not False
 
     def _init_tiktoken(self, path: Path):
         import tiktoken
@@ -66,15 +68,154 @@ class LLMTokenizer:
         self.vocab_size = len(ranks) + len(special)
 
     # ---------------------------------------------------------------- basic ops
-    def encode(self, text: str, add_special: bool = False) -> list[int]:
+    _special_lock = threading.Lock()
+
+    def encode(self, text: str, add_special: bool = False, parse_special: bool = True) -> list[int]:
+        """parse_special=False reads control-token text such as "<|im_end|>" as ordinary characters, the way
+        untrusted user text should be read; True (the tokenizer's normal behaviour) turns it into the real token."""
+        return self.encode_offsets(text, add_special, parse_special)[0]
+
+    def encode_offsets(self, text: str, add_special: bool = False,
+                       parse_special: bool = True) -> tuple[list[int], list[tuple[int, int]]]:
+        """Token ids and each token's (start, end) character span in `text` (added BOS: (0, 0))."""
         if not text:
-            return [self.bos_id] if add_special and self.bos_id is not None else []
+            return ([self.bos_id], [(0, 0)]) if add_special and self.add_bos else ([], [])
         if self.kind == "hf":
-            return self.tk.encode(text, add_special_tokens=add_special).ids
-        ids = self.tk.encode(text, allowed_special="all")
-        if add_special and self.bos_id is not None and (not ids or ids[0] != self.bos_id):
-            ids = [self.bos_id] + ids
-        return ids
+            if parse_special:
+                e = self.tk.encode(text, add_special_tokens=add_special)
+            else:
+                with self._special_lock:
+                    self.tk.encode_special_tokens = True
+                    try:
+                        e = self.tk.encode(text, add_special_tokens=add_special)
+                    finally:
+                        self.tk.encode_special_tokens = False
+            ids, offs = list(e.ids), [tuple(o) for o in e.offsets]
+        else:
+            if parse_special:
+                ids = self.tk.encode(text, allowed_special="all")
+            else:
+                ids = self.tk.encode(text, allowed_special=set(), disallowed_special=())
+            _, starts = self.tk.decode_with_offsets(ids)
+            offs = [(a, b) for a, b in zip(starts, list(starts[1:]) + [len(text)])]
+        if add_special and self.add_bos and (not ids or ids[0] != self.bos_id):
+            ids, offs = [self.bos_id] + ids, [(0, 0)] + offs
+        return ids, offs
+
+    @staticmethod
+    def locate(text: str, contents: list[str]) -> list[tuple[int, int] | None]:
+        """Character span of each content string in `text`, searched in order (a chat template renders the messages
+        in order). Templates that trim a message are matched by its trimmed text; one not found gives None."""
+        out, cur = [], 0
+        for c in contents:
+            span = None
+            for cand in (c, c.strip()):
+                if cand:
+                    i = text.find(cand, cur)
+                    if i >= 0:
+                        span = (i, i + len(cand))
+                        break
+            out.append(span)
+            if span:
+                cur = span[1]
+        return out
+
+    def encode_spans(self, text: str, spans: list[tuple[int, int] | None], add_special: bool = False,
+                     literal: bool = False) -> tuple[list[int], list[tuple[int, int] | None]]:
+        """Encode `text` and give the token range [start, end) of each character span (None stays None).
+        literal=True: the text inside the spans is read with parse_special=False (the template's own control
+        tokens outside them are still parsed), each span then starting on a token boundary."""
+        if not literal:
+            ids, offs = self.encode_offsets(text, add_special)
+            out = []
+            for sp in spans:
+                if sp is None:
+                    out.append(None)
+                    continue
+                hit = [j for j, (a, b) in enumerate(offs) if b > sp[0] and a < sp[1] and b > a]
+                out.append((hit[0], hit[-1] + 1) if hit else None)
+            return ids, out
+        cuts, kinds, cur = [], [], 0
+        order = sorted((sp, k) for k, sp in enumerate(spans) if sp is not None)
+        for sp, k in order:
+            if sp[0] > cur:
+                cuts.append((cur, sp[0])); kinds.append(None)
+            cuts.append(sp); kinds.append(k)
+            cur = sp[1]
+        if cur < len(text):
+            cuts.append((cur, len(text))); kinds.append(None)
+        ids, out = (self.encode("", add_special=True) if add_special else []), [None] * len(spans)
+        for (a, b), k in zip(cuts, kinds):
+            piece = self.encode(text[a:b], parse_special=k is None)
+            if k is not None:
+                out[k] = (len(ids), len(ids) + len(piece))
+            ids += piece
+        return ids, out
+
+    def find_span(self, text: str, substring: str, add_special: bool = False,
+                  literal: bool = False, which: int = -1,
+                  search_range: tuple[int, int] | None = None) -> range:
+        """Token range(start, end) covering `substring` inside `text` (which=-1 picks the last match, 0 the first)."""
+        if not substring:
+            raise ValueError("substring must be non-empty.")
+        lo, hi = search_range if search_range is not None else (0, len(text))
+        matches: list[tuple[int, int]] = []
+        for cand in (substring, substring.strip()):
+            if not cand:
+                continue
+            cur = lo
+            while True:
+                i = text.find(cand, cur, hi)
+                if i < 0:
+                    break
+                matches.append((i, i + len(cand)))
+                cur = i + 1
+            if matches:
+                break
+        if not matches:
+            raise ValueError(f"Substring {substring!r} not found in text.")
+        span = matches[which]
+        _, tspans = self.encode_spans(text, [span], add_special=add_special, literal=literal)
+        ts = tspans[0]
+        if ts is None:
+            raise ValueError(f"Substring {substring!r} did not map to any tokens.")
+        return range(ts[0], ts[1])
+
+    def _strip_special_str(self, s: str) -> str:
+        for tok in (self.eos_token, self.bos_token, "<turn|>", "<|turn>", "<|im_end|>", "<|eot_id|>", "<|end_of_text|>"):
+            if tok:
+                s = s.replace(tok, "")
+        return s.strip()
+
+    def split_thinking(self, ids: list[int]) -> tuple[str, str]:
+        """Split generated token ids into (thought, answer) using tokenizer_config.json's thinking delimiters
+        (e.g. Gemma 4 '<|channel>thought\\n...<channel|>') or '<think>...</think>'. Returns ('', full_text) when no
+        thinking channel is present."""
+        if not ids:
+            return "", ""
+        raw = self.decode(list(ids), skip_special=False)
+        clean = self.decode(list(ids), skip_special=True)
+        delims: list[tuple[str, str]] = []
+        rt = (self.cfg.get("response_template") or {}).get("fields") or {}
+        th = rt.get("thinking") if isinstance(rt, dict) else None
+        if isinstance(th, dict) and th.get("open") and th.get("close"):
+            delims.append((str(th["open"]), str(th["close"])))
+        delims.extend([
+            ("<|channel>thought\n", "<channel|>"),
+            ("<|channel>thought", "<channel|>"),
+            ("<think>", "</think>"),
+        ])
+        for op, cl in delims:
+            if op in raw:
+                after_open = raw.split(op, 1)[1]
+                if cl in after_open:
+                    thought_part, ans_part = after_open.split(cl, 1)
+                    return self._strip_special_str(thought_part), self._strip_special_str(ans_part)
+                return self._strip_special_str(after_open), ""
+            if cl in raw:
+                thought_part, ans_part = raw.split(cl, 1)
+                return self._strip_special_str(thought_part), self._strip_special_str(ans_part)
+        return "", clean.strip()
 
     def decode(self, ids: list[int], skip_special: bool = False) -> str:
         if self.kind == "hf":
@@ -111,7 +252,7 @@ class LLMTokenizer:
         def raise_exception(msg):
             raise ValueError(msg)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[_GenerationTag])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[_GenerationTag, "jinja2.ext.loopcontrols"])
         env.globals["raise_exception"] = raise_exception
         env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
         env.filters["tojson"] = lambda x, indent=None, ensure_ascii=False, **kw: json.dumps(x, indent=indent, ensure_ascii=ensure_ascii)

@@ -120,7 +120,7 @@ def _load_safetensors_dict(path: Path) -> dict[str, torch.Tensor]:
             for k in sf.keys():
                 out[k] = sf.get(k).clone()
         finally:
-            sf.fh.close()
+            sf.close()
     return out
 
 

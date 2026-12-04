@@ -7,7 +7,7 @@ import torch
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ...flow import FlowError, Plan, compile_flow
+from ...flow import FlowError, Plan, compile_flow, parse_index_spec
 from ...llm import Stepper, rms_norm
 from ...registry import LOADED
 from ...runs import STORE
@@ -70,6 +70,8 @@ def neuron_words(adapter, layer: int, idx: list[int], k: int = 8, through: int =
                  pos: int | None = None, token: int = -1, ref_resid: torch.Tensor | None = None) -> list[dict]:
     m = adapter.model
     wd = m.W(f"model.layers.{layer}.mlp.down_proj.weight")[:, torch.tensor(idx, device=m.device)].float().T
+    if getattr(m, "sandwich", False):
+        wd = wd * m.norm_w(f"model.layers.{layer}.post_feedforward_layernorm.weight").float()
     sched = schedule or list(range(m.cfg.n_layers))
     p = pos if pos is not None else (sched.index(layer) if layer in sched else layer)
     S = len(sched)
@@ -95,10 +97,14 @@ def neuron_words(adapter, layer: int, idx: list[int], k: int = 8, through: int =
             if lq in getattr(m, "moe_layers", {}):
                 continue
             pre = f"model.layers.{lq}."
-            h2 = rms_norm(x_all, m.norm_w(pre + "post_attention_layernorm.weight"), m.cfg.eps)
+            pre_norm_name = "pre_feedforward_layernorm.weight" if getattr(m, "sandwich", False) else "post_attention_layernorm.weight"
+            h2 = rms_norm(x_all, m.norm_w(pre + pre_norm_name), m.cfg.eps)
             gate = h2 @ m.W(pre + "mlp.gate_proj.weight").T
             up = h2 @ m.W(pre + "mlp.up_proj.weight").T
-            x_all = x_all + (m.act(gate) * up) @ m.W(pre + "mlp.down_proj.weight").T
+            mlp_out = (m.act(gate) * up) @ m.W(pre + "mlp.down_proj.weight").T
+            if getattr(m, "sandwich", False):
+                mlp_out = rms_norm(mlp_out, m.norm_w(pre + "post_feedforward_layernorm.weight"), m.cfg.eps)
+            x_all = x_all + mlp_out
         h_out = m.final_norm(x_all).float().cpu()
         wd = (h_out[1:] - h_out[:1]) / alpha
     else:
@@ -175,13 +181,27 @@ def _span_slice(acts: torch.Tensor, n_in: int, span: str = "reply") -> torch.Ten
     return acts.float()
 
 
+def _resolve_blocks(pos: int | str = -1, blocks: str | list[int] | None = None, s: int = 1) -> list[int]:
+    spec = blocks if (blocks is not None and str(blocks).strip() != "") else pos
+    if isinstance(spec, int):
+        return [spec] if 0 <= spec < s else list(range(s))
+    spec_s = str(spec).strip()
+    if not spec_s or spec_s in ("-1", "all", "*"):
+        return list(range(s))
+    if spec_s.lstrip("-").isdigit() and spec_s.count("-") <= 1:
+        p = int(spec_s)
+        return [p] if 0 <= p < s else list(range(s))
+    resolved = parse_index_spec(spec_s, s)
+    return resolved if resolved else list(range(s))
+
+
 def compare_neurons_from_acts(adapter, schedule: list[int], acts_a: list[dict], acts_b: list[dict],
-                              pos: int = -1, span: str = "reply", k: int = 15,
-                              strict: bool = True, through: int = 0) -> dict:
+                              pos: int | str = -1, span: str = "reply", k: int = 15,
+                              strict: bool = True, through: int = 0, blocks: str | list[int] | None = None) -> dict:
     if not acts_a or not acts_b:
         raise ValueError("Provide at least one prompt in Group A and one in Group B.")
     S = len(schedule)
-    blocks_to_scan = [pos] if 0 <= pos < S else list(range(S))
+    blocks_to_scan = _resolve_blocks(pos, blocks, S)
 
     def rank_block(p: int, top_n: int) -> dict | None:
         A_slices = [_span_slice(r["neurons"][p], r["n_in"], span) for r in acts_a if p in r["neurons"]]
@@ -299,10 +319,11 @@ def _normalize_prompt_item(item, default_system: str = "", default_chat: bool = 
     raise ValueError("Each item in Group A / Group B must be a prompt string or conversation object.")
 
 
-def iter_neuron_ab_hunt(adapter, base_plan, set_a: list, set_b: list, pos: int = -1,
+def iter_neuron_ab_hunt(adapter, base_plan, set_a: list, set_b: list, pos: int | str = -1,
                         span: str = "reply", max_new_tokens: int = 14, k: int = 15,
                         strict: bool = True, system: str | None = None, chat: bool | None = None,
-                        prefill: str | None = None, record_run=None, through: int = 0):
+                        prefill: str | None = None, record_run=None, through: int = 0,
+                        blocks: str | list[int] | None = None):
     def_sys = base_plan.params.get("system", "") if system is None else system
     def_chat = bool(base_plan.params.get("use_chat_template", True)) if chat is None else bool(chat)
     def_pre = base_plan.params.get("prefill", "") if prefill is None else prefill
@@ -375,7 +396,7 @@ def iter_neuron_ab_hunt(adapter, base_plan, set_a: list, set_b: list, pos: int =
             "runs_b": [{"prompt": x["prompt"], "text": x["text"], "run_id": x["run_id"]} for x in acts_b],
         }
 
-    out = compare_neurons_from_acts(adapter, base_plan.schedule, acts_a, acts_b, pos=pos, span=span, k=k, strict=strict, through=through)
+    out = compare_neurons_from_acts(adapter, base_plan.schedule, acts_a, acts_b, pos=pos, span=span, k=k, strict=strict, through=through, blocks=blocks)
     out["through"] = through
     out["status"] = "done"
     out["_progress"] = 1.0
@@ -384,8 +405,9 @@ def iter_neuron_ab_hunt(adapter, base_plan, set_a: list, set_b: list, pos: int =
 
 def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | str,
                             suppress: list[str] | str | None = None,
-                            pos: int = -1, k: int = 10, use_norm: bool = False,
-                            through: int = 0, cap: dict | None = None) -> dict:
+                            pos: int | str = -1, k: int = 10, use_norm: bool = False,
+                            through: int = 0, cap: dict | None = None,
+                            blocks: str | list[int] | None = None) -> dict:
     if isinstance(promote, str):
         promote = [w for w in promote.replace(",", " ").split() if w.strip()]
     if isinstance(suppress, str):
@@ -419,14 +441,16 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
     d_dev = d.to(m.device)
 
     S = len(schedule)
-    blocks = [pos] if 0 <= pos < S else list(range(S))
+    blocks = _resolve_blocks(pos, blocks, S)
 
     def search_block(p: int, top_n: int) -> dict | None:
         layer = schedule[p]
         if layer in getattr(m, "moe_layers", {}):
             return None
-        wd = m.W(f"model.layers.{layer}.mlp.down_proj.weight").float()
-        push = (wd.T @ d_dev).cpu()
+        wd = m.W(f"model.layers.{layer}.mlp.down_proj.weight")
+        d_blk = d_dev * m.norm_w(f"model.layers.{layer}.post_feedforward_layernorm.weight").float() if getattr(m, "sandwich", False) else d_dev
+        push = (wd.T @ d_blk.to(wd.dtype)).float().cpu()
+        del wd
         n_take = min(top_n, int(push.shape[0]))
         top = push.topk(n_take)
         idx_list = top.indices.tolist()
@@ -450,6 +474,8 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
 
     if len(blocks) == 1:
         res = search_block(blocks[0], k)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if res is None:
             raise ValueError(f"Block #{blocks[0]} is an MoE block (no single MLP down_proj).")
         return {
@@ -469,6 +495,8 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
         if b_res is not None:
             per_block.append(b_res)
             all_rows.extend(b_res["neurons"])
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     all_rows.sort(key=lambda r: r["push"], reverse=True)
     return {
         "mode": "all_blocks",
@@ -478,6 +506,20 @@ def search_neurons_by_words(adapter, schedule: list[int], promote: list[str] | s
         "neurons": all_rows[:k],
         "blocks": per_block,
     }
+
+
+def _match_keyword_spec(text: str, spec: str) -> bool:
+    if not spec:
+        return False
+    s = spec.strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1]
+    hay = text.lower()
+    for term in s.split("|"):
+        t = term.strip().lower()
+        if t and t in hay:
+            return True
+    return False
 
 
 def iter_neuron_batch_test(adapter, edited_plan, test_prompts: list, control_prompts: list | None = None,
@@ -492,7 +534,6 @@ def iter_neuron_batch_test(adapter, edited_plan, test_prompts: list, control_pro
     if not tests and not ctrls:
         raise ValueError("Provide at least one test or control prompt.")
 
-    pat = _re.compile(keyword_regex, _re.I) if keyword_regex else None
     total = 2 * (len(tests) + len(ctrls))
     done = 0
 
@@ -546,8 +587,8 @@ def iter_neuron_batch_test(adapter, edited_plan, test_prompts: list, control_pro
         done += 1
         e_txt = gen_one(it, True)
         done += 1
-        b_match = bool(pat.search(b_txt)) if pat else False
-        e_match = bool(pat.search(e_txt)) if pat else False
+        b_match = _match_keyword_spec(b_txt, keyword_regex)
+        e_match = _match_keyword_spec(e_txt, keyword_regex)
         base_hits += int(b_match)
         edit_hits += int(e_match)
         test_rows.append({
@@ -584,7 +625,8 @@ class NeuronABHuntReq(BaseModel):
     set_b: list = []
     runs_a: list[str] = []
     runs_b: list[str] = []
-    pos: int = -1
+    pos: int | str = -1
+    blocks: str | list[int] | None = None
     span: str = "reply"
     max_new_tokens: int = 14
     k: int = 15
@@ -599,7 +641,8 @@ class NeuronWordSearchReq(BaseModel):
     flow: dict | None = None
     promote: list[str] | str
     suppress: list[str] | str | None = None
-    pos: int = -1
+    pos: int | str = -1
+    blocks: str | list[int] | None = None
     k: int = 10
     use_norm: bool = False
     through: int = 0
@@ -701,6 +744,7 @@ def api_neurons_hunt_ab(req: NeuronABHuntReq):
             max(1, min(req.k, 500)),
             req.strict,
             max(0, req.through),
+            req.blocks,
         )
         res["status"] = "done"
         return {"task": None, "result": res, "status": "done"}
@@ -713,7 +757,7 @@ def api_neurons_hunt_ab(req: NeuronABHuntReq):
             pos=req.pos, span=req.span, max_new_tokens=req.max_new_tokens,
             k=max(1, min(req.k, 500)), strict=req.strict,
             system=req.system, chat=req.chat, prefill=req.prefill,
-            through=max(0, req.through),
+            through=max(0, req.through), blocks=req.blocks,
         ),
         weights=adapter.model.W,
     )
@@ -739,6 +783,7 @@ def api_neurons_search_words(req: NeuronWordSearchReq):
         req.use_norm,
         max(0, req.through),
         cap,
+        req.blocks,
     )
 
 
@@ -813,6 +858,8 @@ class NeuronsPlugin(FeaturePlugin):
     id = "neurons"
     name = "MLP Neuron Explorer & Contrastive Analysis"
     version = "0.2.0"
+    view_type = "playbook"
+    default_enabled = True
     description = "Inspect per-token MLP neuron activations, compare Group A vs Group B activity, project unembeddings, and wire/clamp neurons."
     families = ("causal_lm",)
     router = router

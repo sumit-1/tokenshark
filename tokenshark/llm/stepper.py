@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 import torch
 
-from ..engine import Cancelled, RunContext, set_determinism
+from ..engine import Cancelled, RunContext, host_sync, set_determinism
 from ..flow import Plan, parse_index_spec
 from ..kvcache import KVCache
 
@@ -27,7 +27,10 @@ class Stepper:
         self.ad, self.model, self.plan = ad, ad.model, plan
         p = self.p_ = plan.params
         set_determinism(p["seed"])
-        prompt_ids, prefill_ids = ad.build_ids(p)
+        if hasattr(ad, "build_ids_with_roles"):
+            prompt_ids, prefill_ids, self.roles = ad.build_ids_with_roles(p)
+        else:                                    # adapters with their own build_ids: no role spans
+            (prompt_ids, prefill_ids), self.roles = ad.build_ids(p), []
         if not prompt_ids and not prefill_ids and prefix is None:
             prompt_ids = [ad.tok.bos_id or 0]
         if not prompt_ids and not prefill_ids:
@@ -41,7 +44,7 @@ class Stepper:
         if ctx_hook:
             ctx_hook(ctx)
         ctx.token_ranges = {"prompt": range(0, len(prompt_ids)), "prefill": range(len(prompt_ids), self.n_in),
-                            "generated": range(self.n_in, planned)}
+                            "input": range(0, self.n_in), "generated": range(self.n_in, planned)}
         ctx.capture = True
         # Side-branch fork specs grouped by schedule position
         forks_by_pos: dict[int, list] = {}
@@ -55,10 +58,10 @@ class Stepper:
             specs += [{"mode": p.get("prefix_mode", "shift"), "offset": p.get("prefix_offset", 0),
                        "layers": p.get("prefix_layers", "all"), "label": p.get("prefix_label", "imported")}] * (len(prefixes) - len(specs))
         S_ = len(plan.schedule)
-        est = ad.cfg.n_heads * planned * (planned + sum(len(c) for c in prefixes)) * S_ * 2
-        ctx.store["want_attn"] = est < int(p.get("attn_budget_mb", 768)) * 2**20
+        self._attn_capture_setup(planned + sum(len(c) for c in prefixes))
         ctx.store["want_neurons"] = planned * ad.cfg.inter * S_ * 2 < int(p.get("neuron_budget_mb", 512)) * 2**20
         ctx.store["want_parts"] = planned * ad.cfg.hidden * S_ * 8 < int(p.get("parts_budget_mb", 768)) * 2**20
+        ctx.store["resid_last"] = str(p.get("resid_rows") or "all").lower() == "last"
         if ad.cfg.moe:
             n_moe = sum(1 for l in plan.schedule if l in self.model.moe_layers)
             ctx.store["want_experts"] = (planned * ad.cfg.moe["k"] * ad.cfg.hidden * n_moe * 2
@@ -91,6 +94,11 @@ class Stepper:
         cache.prefix_spans = spans
         cache.shared = ad.cfg.kv_sharing(plan.schedule)
         cache.states, self.notes = {}, []
+        if getattr(ad.tok, "add_bos", False) and prefix is None and self.prompt_ids and self.prompt_ids[0] != ad.tok.bos_id:
+            self.notes.append(
+                f"prompt starts without {ad.tok.bos_token or '<bos>'} (token 0 is {ad.tok.piece(self.prompt_ids[0])!r}); "
+                f"this model expects a BOS attention sink and activations may be several times larger than normal."
+            )
         for c, (a, b, slots) in zip(prefixes, spans):
             for slot, stt in c.states.items():
                 if slots is None or slot in slots:
@@ -105,8 +113,8 @@ class Stepper:
         if p.get("kv_overrides"):
             cache.block_caches = ad.recreate_block_caches(plan, start_pos=start_pos, prompt_scale=self.prompt_scale)
         max_bc_len = max([len(bc) for bc in cache.block_caches.values()], default=0)
-        est = ad.cfg.n_heads * planned * max(planned + sum(len(c) for c in prefixes), max_bc_len + len(prefill_ids) + self.total) * S_ * 2
-        ctx.store["want_attn"] = est < int(p.get("attn_budget_mb", 768)) * 2**20
+        self._attn_capture_setup(max(planned + sum(len(c) for c in prefixes), max_bc_len + len(prefill_ids) + self.total),
+                                 final=True)
         self.cache, self.n_prefix = cache, len(cache)
         self.gen = torch.Generator(device="cpu").manual_seed(p["seed"])
         self.eos = set(ad.cfg.eos_ids) | ({ad.tok.eos_id} if ad.tok.eos_id is not None else set())
@@ -124,6 +132,35 @@ class Stepper:
         self.steps = 0
         self.trace_on = trace
         self.last_lens: dict[int, str] = {}
+
+    def _attn_capture_setup(self, n_keys: int, final: bool = False) -> None:
+        """Decide what attention this run records, from the plan's capture settings:
+          attn_budget_mb  upper bound for the stored weights (0 = record none)
+          attn_layers     schedule positions to record ("all", "5", "3,7", "10:14")
+          attn_queries    "all" (full [heads, T, T]) or "last" (one row per forward pass: the token being predicted)
+        Only blocks that compute softmax attention count (linear-attention blocks store nothing). A run that would
+        go over the budget records no attention and says so in its notes, with the numbers."""
+        ad, p, plan, st = self.ad, self.p_, self.plan, self.ctx.store
+        S_ = len(plan.schedule)
+        lay = str(p.get("attn_layers") or "all").strip().lower()
+        slots = None if lay in ("all", "*", "") else set(parse_index_spec(lay, S_))
+        attn_blocks = [pp for pp, l in enumerate(plan.schedule)
+                       if not ad.cfg.is_linear(l) and (slots is None or pp in slots)]
+        last = str(p.get("attn_queries") or "all").strip().lower() == "last"
+        rows = (len(self._prompt_chunks()) + self.total) if last else self.planned
+        est = ad.cfg.n_heads * rows * n_keys * len(attn_blocks) * 2
+        budget = int(p.get("attn_budget_mb", 768))
+        st["attn_slots"], st["attn_last"] = slots, last
+        st["want_attn"] = est < budget * 2**20
+        if final and not st["want_attn"] and budget > 0 and attn_blocks:
+            self.notes.append(
+                f"attention not captured: it needs about {est / 2**20:,.0f} MB for {len(attn_blocks)} blocks but "
+                f"attn_budget_mb is {budget}. Raise attn_budget_mb, or record less with attn_layers (e.g. \"5,11\") "
+                f"or attn_queries=\"last\".")
+
+    def _prompt_chunks(self) -> list:
+        """The chunks the prompt is read in (one forward pass each): prompt, then prefill."""
+        return [c for c in (self.prompt_ids, self.prefill_ids) if c]
 
     def update_rope(self, params: dict) -> list[str]:
         """Take new RoPE / zeroed-record settings from a recompiled flow, mid-session. Keys sit in the cache
@@ -170,15 +207,24 @@ class Stepper:
         if self.done or self.n_generated >= self.total or not self.logits_rows:
             self.done = True
             return None
+        min_new = int(self.p_.get("min_new_tokens") or 0)
+        last_logits = self.logits_rows[-1][-1]
+        if self.n_generated < min_new and not self.p_.get("ignore_eos") and self.eos:
+            masked = last_logits.clone()
+            for eid in self.eos:
+                if 0 <= int(eid) < masked.shape[-1]:
+                    masked[int(eid)] = float("-inf")
+            if torch.isfinite(masked).any():
+                last_logits = masked
         if self.forced is not None:
             nxt = self.forced
         elif "sampler" in self.box_code:
             from ..blockcode import run_sampler
-            nxt = run_sampler(self.box_code["sampler"], self.logits_rows[-1][-1], self.p_, self.gen, self.ctx)
+            nxt = run_sampler(self.box_code["sampler"], last_logits, self.p_, self.gen, self.ctx)
         else:
-            nxt = self.ad._sample(self.logits_rows[-1][-1], self.p_, self.gen)
+            nxt = self.ad._sample(last_logits, self.p_, self.gen)
         forced, self.forced = self.forced is not None, None
-        if nxt in self.eos and not self.p_.get("ignore_eos") and not forced:
+        if nxt in self.eos and not self.p_.get("ignore_eos") and self.n_generated >= min_new and not forced:
             self.seq.append(nxt)
             self.done = self.eos_stop = True
             return None
@@ -245,7 +291,10 @@ class Stepper:
         if not self.trace_on:
             snap = None
         else:
-            snap = {"pos": p, "layer": sched[p], "node": self.plan.schedule_nodes[p], "top": self._lens_top(self.x),
+            host_sync()                          # the trace reads this block's captures right away
+            defer_lens = getattr(self, "fast_run", False) and self.w_out.device.type != self.x.device.type
+            top_k = [["", 0, 0.0]] if defer_lens else self._lens_top(self.x)
+            snap = {"pos": p, "layer": sched[p], "node": self.plan.schedule_nodes[p], "top": top_k,
                     "resid_norm": round(float(st["resid"][-1][-1]), 3), "attn_norm": round(float(st["attn"][-1][-1]), 3),
                     "mlp_norm": round(float(st["mlp"][-1][-1]), 3)}
         rows = self.ctx.store.get("attn", {}).get(p)
@@ -258,7 +307,8 @@ class Stepper:
                 snap["attends_to"] = [[int(j), self.ad.tok.piece(tok_list[int(j)]) if int(j) < len(tok_list) else "", round(float(w), 3)]
                                       for w, j in zip(v, i)]
             self.trace.append(snap)
-            self.last_lens[p] = snap["top"][0][0]
+            if snap["top"] and snap["top"][0][0]:
+                self.last_lens[p] = snap["top"][0][0]
         # Check if a side-branch fork at this block triggered an early gate / halt
         gate_halt = self.ctx.store.get("fork_gate_halt")
         if gate_halt:
@@ -276,7 +326,7 @@ class Stepper:
         self.bp += 1
         if self.bp == len(sched):                 # end of the stack: final norm + unembed
             self.ctx.store.pop("chunk_origin", None)
-            h = self.x
+            h = self.x[-1:] if self.ctx.store.get("resid_last") else self.x   # lean capture: next-token logits only
             if "final_norm" in self.box_code or "lm_head" in self.box_code:
                 from ..blockcode import run_final_norm, run_lm_head
                 h = (run_final_norm(self.model, self.box_code["final_norm"], h, self.ctx)
@@ -299,6 +349,7 @@ class Stepper:
             return False
         while self.x is not None:
             self.step_block()
+        host_sync()                              # one wait per token: every capture of this token is now readable
         return True
 
     def run_to(self, pos: int, limit: int = 100_000) -> bool:
@@ -379,14 +430,18 @@ class Stepper:
         caps["linear_slots"] = [pp for pp, l in enumerate(plan.schedule) if ad.cfg.is_linear(l)]
         caps["consistent"] = self.x is None
         block_stats = {}
+        missing_lens = [pp for pp in range(len(plan.schedule))
+                        if ctx.store.get("stats", {}).get(pp) and self.last_lens.get(pp) is None and pp in caps["resid_post"]]
+        if missing_lens:
+            batch_h = torch.cat([caps["resid_post"][pp][-1:] for pp in missing_lens], 0).to(ad.device, self.model.dtype)
+            batch_top = self.model.final(batch_h, self.w_out).argmax(-1).tolist()
+            for pp, tid in zip(missing_lens, batch_top):
+                self.last_lens[pp] = ad.tok.piece(int(tid))
         for pp in range(len(plan.schedule)):
             st = ctx.store.get("stats", {}).get(pp)
             if not st:
                 continue
             lens_last = self.last_lens.get(pp)
-            if lens_last is None and pp in caps["resid_post"]:
-                lg = self.model.final(caps["resid_post"][pp][-1:].to(ad.device, self.model.dtype), self.w_out)
-                lens_last = ad.tok.piece(int(lg[0].argmax()))
             block_stats[plan.schedule_nodes[pp]] = {
                 "pos": pp, "layer": plan.schedule[pp],
                 "resid_norm": round(float(torch.cat(st["resid"]).mean()), 3),
@@ -409,16 +464,21 @@ class Stepper:
         n_in = self.n_in
         seq = self.seq
         gen_text = ad.tok.decode(seq[n_in:], skip_special=True)
+        thought_text, answer_text = ad.tok.split_thinking(seq[n_in:])
         gate_halt = ctx.store.get("fork_gate_halt")
         if isinstance(gate_halt, str) and gate_halt.strip() and gate_halt not in gen_text:
             gen_text = (gen_text + (" " if gen_text else "") + gate_halt).strip()
         outputs = {
             "text": gen_text,
+            "thought": thought_text,
+            "answer": answer_text,
             "tokens": [ad.tok.piece(i) for i in seq + inflight], "token_ids": seq + inflight,
             "segments": [{"origin": "prompt", "start": 0, "end": len(self.prompt_ids)},
                          {"origin": "prefill", "start": len(self.prompt_ids), "end": n_in},
                          {"origin": "generated", "start": max(n_in, 0), "end": max(n_in, len(seq))},
                          {"origin": "inflight", "start": len(seq), "end": len(seq) + len(inflight)}],
+            # where each message's content sits in "tokens": [{"role", "index", "start", "end"}] (end exclusive)
+            "roles": [dict(r) for r in self.roles],
             "alternatives": alts,
             "block_stats": block_stats,
             "forks": dict(ctx.store.get("fork_outputs") or {}),

@@ -26,7 +26,15 @@ Generic knobs on LLMConfig a plugin may set (defaults keep a plain Llama-style d
 
 Weight-name conventions the engine detects by itself: q_norm / k_norm (QK-norm), pre_feedforward_layernorm +
 post_feedforward_layernorm (norms after attention and MLP as well as before), layer_scalar (per-layer residual
-scale), attention biases, gated attention, mixture-of-experts layouts.
+scale), attention biases, gated attention, mixture-of-experts layouts, self_attn.qkv_proj (fused q/k/v),
+attention_residual_gate / feedforward_residual_gate (learned residual mixing, ops.residual_gate), an MLP with
+up_proj but no gate_proj (not gated: act(up) -> down), and in MoE blocks: gate.e_score_correction_bias (router bias
+used only to pick experts), experts.up_proj/down_proj stacked [experts, out, in] (optionally MXFP4: uint8 values +
+`<name>_scale`), experts.post_expert_norm.weight [experts, d] (RMSNorm of each expert's output, own gain per expert),
+shared_experts.norm.weight (RMSNorm of the shared expert's output).
+
+Config keys read generically: hidden_act "relu2" (squared ReLU), scoring_func "sigmoid" (router scores are
+sigmoids, not a softmax), rope_parameters {layer_type: {"rope_type": "none"}} (no RoPE in those layers).
 """
 from __future__ import annotations
 
@@ -59,4 +67,14 @@ class ArchHooks:
 
     def media_encoder(self, model):
         """A MediaEncoder (tokenshark.llm.media) for this checkpoint, or None for text-only."""
+        return None
+
+    def weight_names(self, keys: list[str], cfg) -> dict[str, str] | None:
+        """For checkpoints with their own tensor names: {engine name: checkpoint name} built from the checkpoint's
+        keys (engine names are the Hugging Face ones: model.layers.N.self_attn.q_proj.weight, ...). None = as is."""
+        return None
+
+    def weight_transform(self, cfg):
+        """A function (engine name, tensor) -> tensor applied to every weight as it is read (e.g. transpose a
+        [in, out] kernel, reorder RoPE pairs), or None."""
         return None

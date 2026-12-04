@@ -36,9 +36,16 @@ def _need(cap: dict, pos: int):
     return sel.long(), cap["moe_w"][pos].float()
 
 
-def _probs(cap: dict, pos: int):
+def _probs(cap: dict, pos: int, adapter=None):
+    """The router's scores at every token as a distribution over the experts. Softmax routers: the softmax. Sigmoid
+    routers (one independent score per expert): the sigmoids, normalised to sum to 1."""
     lg = (cap.get("router") or {}).get(pos)
-    return None if lg is None else torch.softmax(lg.float(), -1)
+    if lg is None:
+        return None
+    if adapter is not None and (adapter.cfg.moe or {}).get("score") == "sigmoid":
+        s = torch.sigmoid(lg.float())
+        return s / s.sum(-1, keepdim=True).clamp(min=1e-12)
+    return torch.softmax(lg.float(), -1)
 
 
 def _n_experts(adapter, layer: int) -> int:
@@ -92,7 +99,7 @@ def overview(adapter, cap: dict, schedule: list[int], nodes: list[str]) -> dict:
         live = w != 0
         cnt = torch.zeros(E).index_add_(0, sel[live], torch.ones(int(live.sum())))
         wsum = torch.zeros(E).index_add_(0, sel[live], w[live])
-        pr = _probs(cap, pos)
+        pr = _probs(cap, pos, adapter)
         ent = float((-(pr * (pr + 1e-12).log2()).sum(-1)).mean()) if pr is not None else None
         used = cnt / max(1, T)
         blocks.append({"pos": pos, "layer": schedule[pos], "node": nodes[pos], "n_experts": E, "k": k, "tokens": T,
@@ -122,7 +129,7 @@ def block_detail(adapter, cap: dict, schedule: list[int], pos: int, token: int =
     E = lay["n"]
     ids = cap["ids"][:T]
     t = min(max(token if token >= 0 else T + token, 0), T - 1)
-    pr = _probs(cap, pos)
+    pr = _probs(cap, pos, adapter)
     parts = (cap.get("moe_parts") or {}).get(pos)                # [T, k, d] each chosen expert's weighted write
     shared = (cap.get("moe_shared") or {}).get(pos)
     live = w != 0
@@ -215,7 +222,7 @@ def expert_detail(adapter, cap: dict, schedule: list[int], pos: int, index: int)
         raise ValueError(f"This block has experts 0…{E - 1}.")
     live = (sel == index) & (w != 0)
     weight = (w * live).sum(-1)                                                    # [T], 0 where not chosen
-    pr = _probs(cap, pos)
+    pr = _probs(cap, pos, adapter)
     rows = torch.where(live.any(-1))[0]
     co = Counter(int(e) for r in rows for e, ok in zip(sel[r], w[r] != 0) if ok and int(e) != index)
     out = {"pos": pos, "layer": layer, "index": index, "n_experts": E,
@@ -234,7 +241,8 @@ def expert_detail(adapter, cap: dict, schedule: list[int], pos: int, index: int)
     sim[index] = -2
     out["similar"] = [[int(i), round(float(v), 3)] for v, i in zip(*sim.topk(min(5, E - 1)))]
     lay = adapter.model.moe_layers[layer]
-    out["size"] = sum(int(torch.tensor(t.shape).prod()) for t in adapter.model.expert_weights(lay, index))
+    out["size"] = sum(int(torch.tensor(t.shape).prod()) for t in adapter.model.expert_weights(lay, index)
+                      if t is not None)
     return out
 
 

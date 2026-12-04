@@ -23,7 +23,7 @@ from typing import Any
 # Plan data model (serialisable - stored in every run manifest)
 # --------------------------------------------------------------------------------------
 
-LLM_HOOKS = ["resid_pre", "q", "k", "v", "kv_k", "kv_v", "rope", "attn_heads", "attn_out", "router", "expert_out", "mlp_neurons",
+LLM_HOOKS = ["resid_pre", "q", "k", "v", "kv_k", "kv_v", "rope", "attn_probs", "attn_heads", "attn_out", "router", "expert_out", "mlp_neurons",
              "mlp_out", "resid_post", "weights"]
 MOE_HOOKS = ["router", "expert_out"]     # only on mixture-of-experts blocks: the router's scores · one expert's output
 UNET_HOOKS = ["out", "skip", "both", "word"]
@@ -62,7 +62,7 @@ class Intervention:
     positions: str = "all"   # token positions (LLM) - all | last | prompt | prefill | generated | a:b | 1,2,5
     steps: str = "all"       # step range (diffusion) - all | a:b | 3
     seed: int = 0
-    heads: str = "all"       # attention heads for hook attn_heads - all | a:b | 1,4
+    heads: str = "all"       # attention heads for hooks attn_heads / attn_probs - all | a:b | 1,4
     region: str = ""         # image models: painted mask (PNG data URL) - the intervention only acts there
     ref: str = ""            # patch: source run id · steer: steering-vector id · clamp: run whose min/max to use
     src_positions: str = ""  # patch: token(s) to copy from in the source run ("" = the same token index)
@@ -70,6 +70,7 @@ class Intervention:
     source_neurons: str = "" # wire: detector neuron(s) whose relu(act - threshold) drives the target `neurons`
     threshold: float = 0.0   # wire: activation threshold subtracted before ReLU
     clamp: str = "max"       # clamp: max | min | value
+    scale: str = "raw"       # steer: raw (as-is) | unit (v / ||v||) | resid (||resid|| * v / ||v||)
     experts: str = "all"     # mixture-of-experts hooks (router, expert_out, mlp_neurons): all | 3 | 0:8 | 1,5 | shared
 
 
@@ -231,6 +232,10 @@ def _num(v, default, cast=float):
         return default
 
 
+CAPTURE_KEYS = ("attn_budget_mb", "neuron_budget_mb", "parts_budget_mb", "expert_budget_mb", "attn_layers",
+                "attn_queries", "resid_rows")
+
+
 def _llm_params(nodes: dict, edges: list, find_kind, chain: list, caps: dict) -> dict:
     """Run parameters of a language-model flow: prompt, sampler, KV prefixes, edited box code."""
     params: dict[str, Any] = {}
@@ -239,13 +244,20 @@ def _llm_params(nodes: dict, edges: list, find_kind, chain: list, caps: dict) ->
     params.update(
         system=p.get("system", ""), prompt=p.get("prompt", ""), prefill=p.get("prefill", ""),
         use_chat_template=bool(p.get("use_chat_template", False)), thinking=bool(p.get("thinking", False)),
+        literal_content=bool(p.get("literal_content", False)),
         max_new_tokens=max(0, min(512, _num(s.get("max_new_tokens"), 24, int))),
+        min_new_tokens=max(0, _num(s.get("min_new_tokens"), 0, int)),
+        ignore_eos=bool(s.get("ignore_eos", False)),
         temperature=max(0.0, _num(s.get("temperature"), 0.0)), top_k=max(0, _num(s.get("top_k"), 0, int)),
         top_p=min(1.0, max(0.0, _num(s.get("top_p"), 1.0))) or 1.0,
         seed=_num(s.get("seed"), 0, int), add_bos=bool(p.get("add_bos", True)),
         rope_step_stride=_num(s.get("rope_step_stride"), 1.0, float) if s.get("rope_step_stride") not in (None, "") else 1.0,
         rope_prompt_scale=_num(s.get("rope_prompt_scale"), 1.0, float) if s.get("rope_prompt_scale") not in (None, "") else 1.0,
     )
+    # What the run records (FlowBuilder.capture): memory budgets in MB and which attention rows to keep.
+    for key in CAPTURE_KEYS:
+        if s.get(key) not in (None, ""):
+            params[key] = _num(s[key], 0, int) if key.endswith("_mb") else str(s[key])
     # RoPE jump for every block: the first generated token is placed at this position (later ones follow from it).
     if s.get("rope_gen_start") not in (None, ""):
         params["rope_gen_start"] = _num(s.get("rope_gen_start"), 0.0, float)
@@ -659,12 +671,15 @@ def compile_flow(flow: dict, info: dict) -> Plan:
         if op in ("steer", "project_out") and not src.get("ref"):
             err("Choose a steering vector (make one in the Steering tab).", e["source"])
             continue
-        if op in ("steer", "project_out") and hook in ("attn_heads", "mlp_neurons", "weights", "q", "k", "v", "kv_k", "kv_v", "rope", "router"):
+        if op in ("steer", "project_out") and hook in ("attn_probs", "attn_heads", "mlp_neurons", "weights", "q", "k", "v", "kv_k", "kv_v", "rope", "router"):
             err("A steering vector lives in the residual stream: use resid_pre, attn_out, mlp_out or resid_post.",
                 e["source"])
             continue
         if op == "clamp" and str(src.get("clamp") or "max") not in ("max", "min", "value"):
             err("Clamp to max, min or value.", e["source"])
+            continue
+        if op == "steer" and str(src.get("scale") or "raw") not in ("raw", "unit", "resid"):
+            err("Steer scale must be 'raw', 'unit' or 'resid'.", e["source"])
             continue
         if op == "wire":
             if hook != "mlp_neurons":
@@ -701,6 +716,7 @@ def compile_flow(flow: dict, info: dict) -> Plan:
                                 source_neurons=str(src.get("source_neurons") or ""),
                                 threshold=_num(src.get("threshold"), 0.0, float),
                                 clamp=str(src.get("clamp") or "max"),
+                                scale=str(src.get("scale") or "raw"),
                                 experts=str(src.get("experts") or "all")))
         try:
             parse_index_spec(ivs[-1].neurons, 1_000_000)
@@ -780,7 +796,11 @@ def _round8(v: int) -> int:
 # Index specs ("all", "last", "a:b", "1,2,5") for token positions and diffusion steps
 # --------------------------------------------------------------------------------------
 
-def parse_index_spec(spec: str, n: int, named: dict[str, range] | None = None) -> list[int]:
+def parse_index_spec(spec: str | range | list | tuple, n: int, named: dict[str, range] | None = None) -> list[int]:
+    if isinstance(spec, range):
+        return sorted({i % n for i in spec if -n <= i < n})
+    if isinstance(spec, (list, tuple, set)):
+        return sorted({int(i) % n for i in spec if -n <= int(i) < n})
     spec = (spec or "all").strip().lower()
     if spec in ("all", "*", ""):
         return list(range(n))
@@ -795,12 +815,20 @@ def parse_index_spec(spec: str, n: int, named: dict[str, range] | None = None) -
         part = part.strip()
         if not part:
             continue
-        m = re.fullmatch(r"(-?\d*)\s*:\s*(-?\d*)", part)
-        if m:
-            a = int(m.group(1)) if m.group(1) else 0
-            b = int(m.group(2)) if m.group(2) else n
-            out += list(range(n))[slice(a, b)]
-        elif re.fullmatch(r"-?\d+", part):
+        if named and part in named:
+            out += list(named[part])
+            continue
+        if ":" in part:
+            lhs, rhs = (x.strip() for x in part.split(":", 1))
+            if (not lhs or (lhs.lstrip("-").isdigit() and lhs.count("-") <= 1)) and (
+                not rhs or (rhs.lstrip("-").isdigit() and rhs.count("-") <= 1)
+            ):
+                a = int(lhs) if lhs else 0
+                b = int(rhs) if rhs else n
+                out += list(range(n))[slice(a, b)]
+                continue
+            raise ValueError(f"Can't read index spec '{spec}'. Use all, last, a:b or 1,2,5.")
+        if part.lstrip("-").isdigit() and part.count("-") <= 1:
             i = int(part)
             if -n <= i < n:
                 out.append(i % n)

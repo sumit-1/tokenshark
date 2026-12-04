@@ -68,7 +68,8 @@ def _run(lab, fn=None, **kw):
 
 def test_info_flow_and_captures(lab):
     info = lab.info
-    assert info["moe"] == {"n_experts": 6, "top_k": 2, "norm_topk": False, "expert_d_ff": 48, "layers": [0, 2], "shared": True}
+    assert info["moe"] == {"n_experts": 6, "top_k": 2, "norm_topk": False, "score": "softmax", "scale": 1.0,
+                           "expert_d_ff": 48, "layers": [0, 2], "shared": True}
     assert {"router", "expert_out"} <= set(info["hooks"]) and info["capabilities"]["has_moe"]
     nodes = {n["id"]: n["data"] for n in lab.flow().to_dict()["nodes"]}
     assert nodes["block_0"]["moe"] == 6 and "moe" not in nodes["block_1"] and "MoE 2 of 6" in nodes["block_0"]["sub"]

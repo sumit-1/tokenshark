@@ -79,6 +79,8 @@ class LLMConfig:
                             "inter": int(hf.get("moe_intermediate_size") or hf["intermediate_size"]),
                             "aux_coef": hf.get("router_aux_loss_coef"),
                             "scale": float(hf.get("routed_scaling_factor") or 1.0),
+                            # router scores: "softmax" over the experts, or one "sigmoid" per expert (DeepSeek-V3)
+                            "score": str(hf.get("scoring_func") or "softmax"),
                             "groups": ((int(hf.get("n_group") or 1), int(hf.get("topk_group") or 1))
                                        if hf.get("topk_method") == "group_limited_greedy" else None)}
             if self.model_type == "deepseek_v2":

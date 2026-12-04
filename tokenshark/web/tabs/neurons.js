@@ -43,17 +43,22 @@ S.neu = {
   detail: null,
   // Contrastive Activity state
   abPos: 19,
+  abBlocks: '',
+  abViewBlock: -1,
   abSpan: 'reply',
   abTokens: 14,
   abK: 10,
   abStrict: true,
   abSystem: DEFAULT_SYS,
+  abPrefill: '',
   abChat: true,
   abSetA: DEFAULT_SET_A,
   abSetB: DEFAULT_SET_B,
   abResult: null,
   // Vocabulary Projection state
   wPos: 19,
+  wBlocks: '',
+  wViewBlock: -1,
   wPromote: ' cannot,  unable,  Unfortunately,  unfortunately,  sorry,  not',
   wSuppress: ' will,  confirm,  refund,  yes,  Yes,  process',
   wK: 10,
@@ -89,6 +94,49 @@ function throughSelect(st, onChange) {
 
 function linesOf(text) {
   return String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+}
+
+function parseBlockSpec(spec, nL) {
+  const s = String(spec || '').trim().toLowerCase()
+  if (!s || s === '-1' || s === 'all' || s === '*') return null
+  const out = new Set()
+  for (const raw of s.split(',')) {
+    const part = raw.trim()
+    if (!part) continue
+    if (part.includes(':')) {
+      const [lhs, rhs] = part.split(':', 2).map(x => x.trim())
+      const a = lhs ? (+lhs < 0 ? nL + +lhs : +lhs) : 0
+      const b = rhs ? (+rhs < 0 ? nL + +rhs : +rhs) : nL
+      for (let i = Math.max(0, a); i < Math.min(nL, b); i++) out.add(i)
+    } else if (!Number.isNaN(+part)) {
+      const i = +part < 0 ? nL + +part : +part
+      if (i >= 0 && i < nL) out.add(i)
+    }
+  }
+  return out.size ? out : null
+}
+
+function filterMultiBlockResult(r, spec, mode = 'ab', k = 15) {
+  if (!r || !r.blocks?.length) return r
+  const nL = S.info?.n_layers || 48
+  const allowed = parseBlockSpec(spec, nL)
+  if (!allowed) return r
+  const blocks = r.blocks.filter(b => allowed.has(b.pos))
+  if (!blocks.length) return r
+  const all = []
+  blocks.forEach(b => (b.neurons || []).forEach(n => all.push(n)))
+  if (mode === 'ab') {
+    all.sort((a, b) => {
+      const eqA = (a.every_a && a.quiet_b) ? 1 : 0, eqB = (b.every_a && b.quiet_b) ? 1 : 0
+      if (eqA !== eqB) return eqB - eqA
+      const evA = a.every_a ? 1 : 0, evB = b.every_a ? 1 : 0
+      if (evA !== evB) return evB - evA
+      return (b.selectivity || 0) - (a.selectivity || 0)
+    })
+  } else {
+    all.sort((a, b) => (b.push || 0) - (a.push || 0))
+  }
+  return { ...r, blocks, neurons: all.slice(0, Math.max(k, all.length)) }
 }
 
 function findBlockNodeId(posOrLayer) {
@@ -227,7 +275,12 @@ function renderABHunt(p, st, nL) {
 
   const topRow = el('div', { className: 'row' })
   const blkSel = selectOf(allBlockOptions(true), String(st.abPos))
-  blkSel.onchange = () => { st.abPos = +blkSel.value }
+  const blkSpecIn = el('input', { value: st.abBlocks || '', style: 'width:95px', placeholder: 'e.g. 35:39', title: 'Optional multi-block slice or list (e.g. 35:39 or 35,36,37,38). Overrides single Block when set.' })
+  blkSel.onchange = () => {
+    st.abPos = +blkSel.value
+    if (st.abPos >= 0) { st.abBlocks = ''; blkSpecIn.value = '' }
+  }
+  blkSpecIn.oninput = () => { st.abBlocks = blkSpecIn.value.trim() }
   const spanSel = selectOf([
     ['reply', 'reply tokens (last prompt token + generated)'],
     ['last', 'last prompt token only (fast prefill)'],
@@ -242,8 +295,10 @@ function renderABHunt(p, st, nL) {
   kIn.oninput = () => { st.abK = +kIn.value }
   const strictChk = el('input', { type: 'checkbox', checked: st.abStrict })
   strictChk.onchange = () => { st.abStrict = strictChk.checked }
-  const sysIn = el('input', { value: st.abSystem, style: 'width:260px', placeholder: 'System prompt' })
+  const sysIn = el('input', { value: st.abSystem, style: 'width:240px', placeholder: 'System prompt' })
   sysIn.oninput = () => { st.abSystem = sysIn.value }
+  const preIn = el('input', { value: st.abPrefill || '', style: 'width:260px', placeholder: 'Optional assistant prefill (decision point)' })
+  preIn.oninput = () => { st.abPrefill = preIn.value }
 
   const out = el('div')
   const runBtn = btn('Compare Group A vs Group B', async () => {
@@ -252,21 +307,24 @@ function renderABHunt(p, st, nL) {
     const alive = aliveIn('neurons')
     out.innerHTML = spinner(`Running ${setA.length} Group A + ${setB.length} Group B prompts…`)
     try {
+      st.abViewBlock = -1
       const start = await POST('/api/neurons/hunt_ab', {
         flow: flow.getGraph(),
         set_a: setA,
         set_b: setB,
-        pos: st.abPos,
+        pos: st.abBlocks ? -1 : st.abPos,
+        blocks: st.abBlocks || undefined,
         span: st.abSpan,
         max_new_tokens: st.abSpan === 'last' || st.abSpan === 'prompt' ? 0 : st.abTokens,
         k: st.abK,
         strict: st.abStrict,
         through: st.through || 0,
         system: st.abSystem,
+        prefill: st.abPrefill || undefined,
         chat: st.abChat,
       })
       await followTask(start, r => {
-        st.abResult = r
+        st.abResult = st.abBlocks ? filterMultiBlockResult(r, st.abBlocks, 'ab', st.abK) : r
         if (alive()) drawABResult(out, st)
       }, alive)
     } catch (e) {
@@ -276,12 +334,14 @@ function renderABHunt(p, st, nL) {
 
   topRow.append(
     labelled('Block', blkSel),
+    labelled('Blocks (multi)', blkSpecIn),
     labelled('Span', spanSel),
     labelled('Gen tokens', tokIn),
     labelled('Top K', kIn),
     labelled('Decode words with', throughSelect(st)),
     labelled('Consistent across A', strictChk),
     labelled('System', sysIn),
+    labelled('Prefill', preIn),
     runBtn,
   )
   p.appendChild(topRow)
@@ -319,10 +379,23 @@ function drawABResult(out, st) {
 
   const head = el('div', { className: 'small', style: 'margin:6px 0' },
     `Compared <b>${r.n_a}</b> Group A runs vs <b>${r.n_b}</b> Group B runs over <b>${esc(r.span)}</b> tokens` +
+    (r.blocks?.length > 1 ? ` across <b>${r.blocks.length}</b> blocks` : '') +
     (r.n_EveryQuiet != null ? ` · <b>${r.n_EveryQuiet}</b> neurons active across all Group A runs and quiet in Group B.` : '.'))
   out.appendChild(head)
 
-  const mx = Math.max(...r.neurons.map(n => Math.abs(n.selectivity || 0)), 1e-9)
+  let rowsToShow = r.neurons
+  if (r.blocks?.length > 1) {
+    const pillRow = el('div', { className: 'row', style: 'gap:4px;margin:4px 0 8px' })
+    pillRow.appendChild(el('span', { className: 'small', textContent: 'Filter block:' }))
+    pillRow.appendChild(btn(`Combined Top (${r.neurons.length})`, () => { st.abViewBlock = -1; drawABResult(out, st) }, st.abViewBlock === -1 ? 'mini primary' : 'mini'))
+    r.blocks.forEach(b => {
+      pillRow.appendChild(btn(`${b.label} (${b.neurons?.length || 0})`, () => { st.abViewBlock = b.pos; drawABResult(out, st) }, st.abViewBlock === b.pos ? 'mini primary' : 'mini'))
+      if (st.abViewBlock === b.pos && b.neurons?.length) rowsToShow = b.neurons
+    })
+    out.appendChild(pillRow)
+  }
+
+  const mx = Math.max(...rowsToShow.map(n => Math.abs(n.selectivity || 0)), 1e-9)
   const t = el('table', { className: 'grid' })
   t.innerHTML = `<tr>
     <th>Block</th><th>Neuron</th><th>Selectivity (d')</th>
@@ -332,7 +405,7 @@ function drawABResult(out, st) {
     <th>Actions</th>
   </tr>`
 
-  r.neurons.forEach(n => {
+  rowsToShow.forEach(n => {
     const tr = el('tr')
     const badge = (n.every_a && n.quiet_b)
       ? '<span class="chip ok">all A & quiet B</span>'
@@ -374,6 +447,7 @@ function drawABResult(out, st) {
         renderTab()
       }, 'mini'),
       btn('Zero (0)', () => addClampToGraph(n.pos, n.index, 'zero', 0), 'mini'),
+      btn(`Clamp Mean B (${n.mean_b})`, () => addClampToGraph(n.pos, n.index, 'value', n.mean_b), 'mini'),
       btn('Clamp +10', () => addClampToGraph(n.pos, n.index, 'value', 10), 'mini'),
     )
     tr.appendChild(td)
@@ -392,7 +466,12 @@ function renderWordSearch(p, st, nL, inlineBelowAB = false) {
 
   const row = el('div', { className: 'row' })
   const blkSel = selectOf(allBlockOptions(true), String(st.wPos))
-  blkSel.onchange = () => { st.wPos = +blkSel.value }
+  const blkSpecIn = el('input', { value: st.wBlocks || '', style: 'width:95px', placeholder: 'e.g. 35:39', title: 'Optional multi-block slice or list (e.g. 35:39 or 35,36,37,38). Overrides single Block when set.' })
+  blkSel.onchange = () => {
+    st.wPos = +blkSel.value
+    if (st.wPos >= 0) { st.wBlocks = ''; blkSpecIn.value = '' }
+  }
+  blkSpecIn.oninput = () => { st.wBlocks = blkSpecIn.value.trim() }
   const promIn = el('input', { value: st.wPromote, style: 'width:290px', placeholder: 'e.g. cannot, unable, sorry' })
   promIn.oninput = () => { st.wPromote = promIn.value }
   const suppIn = el('input', { value: st.wSuppress, style: 'width:270px', placeholder: 'e.g. will, confirm, refund, yes' })
@@ -404,15 +483,18 @@ function renderWordSearch(p, st, nL, inlineBelowAB = false) {
   const searchBtn = btn('Project Vocabulary', async () => {
     out.innerHTML = spinner('Projecting MLP down_proj columns onto vocabulary direction…')
     try {
-      st.wResult = await POST('/api/neurons/search_words', {
+      st.wViewBlock = -1
+      const rawRes = await POST('/api/neurons/search_words', {
         flow: flow.getGraph(),
         promote: st.wPromote,
         suppress: st.wSuppress,
-        pos: st.wPos,
+        pos: st.wBlocks ? -1 : st.wPos,
+        blocks: st.wBlocks || undefined,
         k: st.wK,
         through: st.through || 0,
         run_id: S.run?.id || null,
       })
+      st.wResult = st.wBlocks ? filterMultiBlockResult(rawRes, st.wBlocks, 'words', st.wK) : rawRes
       drawWordSearchResult(out, st)
     } catch (e) {
       out.innerHTML = `<div class="bad">${esc(e.message)}</div>`
@@ -421,6 +503,7 @@ function renderWordSearch(p, st, nL, inlineBelowAB = false) {
 
   row.append(
     labelled('Block', blkSel),
+    labelled('Blocks (multi)', blkSpecIn),
     labelled('Promote words', promIn),
     labelled('Suppress words', suppIn),
     labelled('Top K', kIn),
@@ -439,10 +522,22 @@ function drawWordSearchResult(out, st) {
     `Promoting tokens: ${(r.promote_tokens || []).map(w => `<span class="chip ok">${esc(w)}</span>`).join('')} ` +
     (r.suppress_tokens?.length ? `· Suppressing: ${r.suppress_tokens.map(w => `<span class="chip bad">${esc(w)}</span>`).join('')}` : '')))
 
-  const mx = Math.max(...r.neurons.map(n => Math.abs(n.push || 0)), 1e-9)
+  let rowsToShow = r.neurons
+  if (r.blocks?.length > 1) {
+    const pillRow = el('div', { className: 'row', style: 'gap:4px;margin:4px 0 8px' })
+    pillRow.appendChild(el('span', { className: 'small', textContent: 'Filter block:' }))
+    pillRow.appendChild(btn(`Combined Top (${r.neurons.length})`, () => { st.wViewBlock = -1; drawWordSearchResult(out, st) }, st.wViewBlock === -1 ? 'mini primary' : 'mini'))
+    r.blocks.forEach(b => {
+      pillRow.appendChild(btn(`${b.label} (${b.neurons?.length || 0})`, () => { st.wViewBlock = b.pos; drawWordSearchResult(out, st) }, st.wViewBlock === b.pos ? 'mini primary' : 'mini'))
+      if (st.wViewBlock === b.pos && b.neurons?.length) rowsToShow = b.neurons
+    })
+    out.appendChild(pillRow)
+  }
+
+  const mx = Math.max(...rowsToShow.map(n => Math.abs(n.push || 0)), 1e-9)
   const t = el('table', { className: 'grid' })
   t.innerHTML = `<tr><th>Block</th><th>Neuron</th><th>Direct Vocab Push</th><th>Pushes for (promotes)</th><th>Pushes against (suppresses)</th><th>Actions</th></tr>`
-  r.neurons.forEach(n => {
+  rowsToShow.forEach(n => {
     const tr = el('tr')
     tr.innerHTML = `
       <td>#${n.pos} · L${n.layer}</td>
@@ -486,8 +581,10 @@ function renderBatchEval(p, st, nL) {
   tokIn.oninput = () => { st.batchTokens = +tokIn.value }
   const regIn = el('input', { value: st.batchRegex, style: 'width:260px', placeholder: 'Regex pattern' })
   regIn.oninput = () => { st.batchRegex = regIn.value }
-  const sysIn = el('input', { value: st.abSystem, style: 'width:260px' })
+  const sysIn = el('input', { value: st.abSystem, style: 'width:220px' })
   sysIn.oninput = () => { st.abSystem = sysIn.value }
+  const preIn = el('input', { value: st.abPrefill || '', style: 'width:180px', placeholder: 'Optional prefill' })
+  preIn.oninput = () => { st.abPrefill = preIn.value }
 
   const out = el('div')
   const runBatchBtn = btn('Run Batch Compare', async () => {
@@ -503,6 +600,7 @@ function renderBatchEval(p, st, nL) {
         max_new_tokens: st.batchTokens,
         keyword_regex: st.batchRegex,
         system: st.abSystem,
+        prefill: st.abPrefill || undefined,
         chat: st.abChat,
       })
       await followTask(start, r => {
@@ -518,6 +616,7 @@ function renderBatchEval(p, st, nL) {
     labelled('Max new tokens', tokIn),
     labelled('Keyword regex', regIn),
     labelled('System', sysIn),
+    labelled('Prefill', preIn),
     runBatchBtn,
   )
   p.appendChild(row)
