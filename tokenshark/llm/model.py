@@ -18,16 +18,67 @@ from ..kvcache import KVCache
 from ..weights import WeightStore
 from .arch import ArchHooks
 from .config import LLMConfig, meta_name_map, meta_transform
-from .ops import _act, apply_rope, rms_norm, rope_inv_freq, yarn_scales
+from .ops import _act, apply_rope, mxfp4_dequant, residual_gate, rms_norm, rope_inv_freq, yarn_scales
 
 
 # Memory kept for the KV tab's per-query analysis (all queries of a run; the oldest are dropped past this budget).
 _Q_HISTORY_BYTES = 256 * 2 ** 20
 
+
+class MoEBatch:
+    """Rendezvous of the prompts of a lockstep batch at one MoE block. Each prompt runs its block in its own thread
+    up to the routed experts, submits its tokens and routing, and waits; when the last one arrives (or the others
+    have left the block without an MoE step), the experts run once over all submitted tokens and every prompt gets
+    its own rows back."""
+
+    def __init__(self, n: int):
+        import threading
+        self.cv = threading.Condition()
+        self.n, self.subs, self.res, self.gen, self.err, self.fn = n, {}, {}, 0, None, None
+        self.seen: set = set()
+
+    def _run(self):
+        keys = list(self.subs)
+        try:
+            outs = self.fn([self.subs[k] for k in keys])
+            self.res = dict(zip(keys, outs))
+        except BaseException as e:            # every waiting prompt sees the error instead of hanging
+            self.err = e
+        self.subs, self.gen = {}, self.gen + 1
+        self.cv.notify_all()
+
+    def submit(self, item, fn):
+        import threading
+        key = threading.get_ident()
+        with self.cv:
+            if self.err is not None:
+                raise self.err
+            self.subs[key], self.fn, g = item, fn, self.gen
+            self.seen.add(key)
+            if len(self.subs) >= self.n:
+                self._run()
+            else:
+                while self.gen == g and self.err is None:
+                    self.cv.wait()
+            if self.err is not None:
+                raise self.err
+            return self.res.pop(key, None)
+
+    def leave(self):
+        """A prompt finished its block without reaching the experts (or failed): stop waiting for it."""
+        with self.cv:
+            self.n -= 1
+            if self.subs and len(self.subs) >= self.n:
+                self._run()
+
+
 class RawLLM:
+    _moe_batch: MoEBatch | None = None       # set while a lockstep batch steps an MoE block (adapter.step_lockstep)
+
     def __init__(self, root: Path, device: str, dtype: torch.dtype, policy: str, keep_layers: int,
-                 arch: ArchHooks | None = None):
-        """arch: what a model plugin adds to the generic reader (see llm/arch.py); None for the built-in families."""
+                 arch: ArchHooks | None = None, placement: dict | None = None):
+        """arch: what a model plugin adds to the generic reader (see llm/arch.py); None for the built-in families.
+        placement: options of the 'moe_stream' weights policy (weights.WeightStore)."""
         self.root = Path(root)
         self.arch = arch
         self.cfg = cfg = LLMConfig(self.root, arch)
@@ -35,12 +86,21 @@ class RawLLM:
         kw = {"skip_prefixes": arch.weight_skip_prefixes} if arch is not None else {}
         if cfg.meta_format:
             kw.update(name_map=meta_name_map(cfg), transform=meta_transform(cfg))
+        if arch is not None:
+            kw["rename"] = lambda keys: arch.weight_names(keys, cfg)
+            tf = arch.weight_transform(cfg)
+            if tf is not None:
+                kw["transform"] = tf
+        if placement:
+            kw["placement"] = placement
         self.W = WeightStore(self.root, device, dtype, policy, keep_layers, **kw)
         self.inv_freq = rope_inv_freq(cfg).to(device)
         self.rope_mult, self.score_mult = yarn_scales(cfg)
         fa = next((i for i in range(cfg.n_layers) if not cfg.is_linear(i)), 0)     # a full-attention layer
         self.qk_norm = self.W.has(f"model.layers.{fa}.self_attn.q_norm.weight")
         self.has_bias = self.W.has(f"model.layers.{fa}.self_attn.q_proj.bias")
+        self.fused_qkv = self.W.has(f"model.layers.{fa}.self_attn.qkv_proj.weight")
+        self.res_gate = self.W.has(f"model.layers.{fa}.attention_residual_gate.weight")
         qshape = self.W.shape(f"model.layers.{fa}.self_attn.q_proj.weight")
         self.attn_gate = bool(qshape) and qshape[0] == 2 * cfg.n_heads * cfg.layer_head_dim(fa)   # gated attention
         self.tied = cfg.tied or not self.W.has("lm_head.weight")
@@ -54,18 +114,33 @@ class RawLLM:
         if cfg.moe and not self.moe_layers:
             raise ValueError("config.json describes a mixture-of-experts model but no router weights "
                              "(…mlp.gate.weight / …block_sparse_moe.gate.weight) were found in the checkpoint.")
+        l0 = next((l for l in range(cfg.n_layers) if l not in self.moe_layers), None)
+        dense_gated = l0 is None or not self.W.has(f"model.layers.{l0}.mlp.up_proj.weight") \
+            or self.W.has(f"model.layers.{l0}.mlp.gate_proj.weight")
+        self.gated_mlp = dense_gated and not any(v["names"] == "stacked_up" for v in self.moe_layers.values())
 
     def _moe_layout(self, l: int) -> dict | None:
         W = self.W
         for base in (f"model.layers.{l}.mlp.", f"model.layers.{l}.block_sparse_moe."):
             if not W.has(base + "gate.weight"):
                 continue
-            shared = next((s for s in ("shared_expert", "shared_experts") if W.has(f"{base}{s}.gate_proj.weight")), None)
-            lay = {"base": base, "router": base + "gate.weight", "n": W.shape(base + "gate.weight")[0],
+            shared = next((s for s in ("shared_expert", "shared_experts")
+                           if W.has(f"{base}{s}.gate_proj.weight") or W.has(f"{base}{s}.up_proj.weight")), None)
+            shp = W.shape(base + "gate.weight")
+            lay = {"base": base, "router": base + "gate.weight",
+                   # [experts, d] (or a stored [d, experts] kernel that the plugin transposes on read)
+                   "n": shp[0] if shp[-1] == self.cfg.hidden else shp[-1],
                    "shared": bool(shared), "shared_name": shared,
-                   "shared_gate": W.has(base + "shared_expert_gate.weight")}
+                   "shared_gate": W.has(base + "shared_expert_gate.weight"),
+                   "shared_gated": bool(shared) and W.has(f"{base}{shared}.gate_proj.weight"),
+                   "shared_norm": bool(shared) and W.has(f"{base}{shared}.norm.weight"),
+                   "bias": W.has(base + "gate.e_score_correction_bias"),
+                   "expert_norm": W.has(base + "experts.post_expert_norm.weight"), "mx": False}
             if W.has(base + "experts.gate_up_proj"):
                 lay["names"] = "stacked"
+            elif W.has(base + "experts.up_proj"):              # stacked, not gated: act(x @ up.T) @ down.T
+                lay["names"] = "stacked_up"
+                lay["mx"] = W.dtype_of(base + "experts.up_proj") == "U8" and W.has(base + "experts.up_proj_scale")
             elif W.has(base + "experts.0.gate_proj.weight"):
                 lay["names"] = ("gate_proj", "up_proj", "down_proj")
             elif W.has(base + "experts.0.w1.weight"):
@@ -75,15 +150,88 @@ class RawLLM:
             return lay
         return None
 
+    def _expert_slab(self, name: str, e: int, mx: bool, ctx: RunContext | None) -> torch.Tensor:
+        """One expert's matrix out of a stacked [experts, out, in] tensor, on the device in the compute dtype
+        (MXFP4 slabs are dequantised there)."""
+        t = self.W.slab_device(name, e)
+        if mx:
+            t = mxfp4_dequant(t, self.W.slab_device(name + "_scale", e), self.dtype)
+        else:
+            t = t.to(self.dtype)
+        if ctx is not None:
+            for iv in ctx.active("weights"):
+                t = apply_op(t, iv, ctx, None)
+        return t
+
     def expert_weights(self, lay: dict, e, ctx: RunContext | None = None):
+        """(gate, up, down) of one expert as [out, in] matrices; gate is None for experts that are not gated."""
         b = lay["base"]
         if e == "shared":
-            return tuple(self._w(f"{b}{lay['shared_name']}.{n}.weight", ctx) for n in ("gate_proj", "up_proj", "down_proj"))
+            s = lay["shared_name"]
+            return ((self._w(f"{b}{s}.gate_proj.weight", ctx) if lay.get("shared_gated", True) else None),
+                    self._w(f"{b}{s}.up_proj.weight", ctx), self._w(f"{b}{s}.down_proj.weight", ctx))
         if lay["names"] == "stacked":
             gu, dn = self._w(b + "experts.gate_up_proj", ctx)[e], self._w(b + "experts.down_proj", ctx)[e]
             half = gu.shape[0] // 2
             return gu[:half], gu[half:], dn
+        if lay["names"] == "stacked_up":
+            return (None, self._expert_slab(b + "experts.up_proj", e, lay["mx"], ctx),
+                    self._expert_slab(b + "experts.down_proj", e, lay["mx"], ctx))
         return tuple(self._w(f"{b}experts.{e}.{n}.weight", ctx) for n in lay["names"])
+
+    def _experts_pooled(self, lay: dict, items: list, E: int, x_norm) -> list:
+        """Routed experts of one MoE block for several prompts at once (lockstep batches): their tokens are joined
+        so every expert is read, moved and dequantised once. items: [(h2, sel, w) or None]; returns the routed
+        output of each item (None where the item computes its own)."""
+        live = [it for it in items if it is not None]
+        if not live:
+            return [None] * len(items)
+        K = max(s.shape[1] for _, s, _ in live)
+        pad = lambda t, v: t if t.shape[1] == K else torch.cat([t, t.new_full((t.shape[0], K - t.shape[1]), v)], 1)  # noqa: E731
+        h = torch.cat([it[0] for it in live])
+        sel = torch.cat([pad(it[1], 0) for it in live])
+        w = torch.cat([pad(it[2], 0) for it in live])
+        out = torch.zeros_like(h)
+        used = [e for e in sel[w != 0].unique().tolist() if 0 <= e < E]
+        self.prefetch_experts(lay, used)
+        for e in used:
+            rows, slot = torch.where((sel == e) & (w != 0))
+            if not rows.numel():
+                continue
+            he = h[rows]
+            g, u, dn = self.expert_weights(lay, e, None)
+            up = he @ u.T
+            oe = (self.act(he @ g.T) * up if g is not None else self.act(up)) @ dn.T
+            if x_norm is not None:
+                oe = rms_norm(oe, x_norm[e], self.cfg.eps)
+            out.index_add_(0, rows, oe * w[rows, slot, None].to(oe.dtype))
+        parts = iter(out.split([it[0].shape[0] for it in live]))
+        return [next(parts) if it is not None else None for it in items]
+
+    def prefetch_experts(self, lay: dict, experts: list[int]):
+        """Start reading the experts a block is about to run (streamed weights: many reads in flight at once)."""
+        if self.W.policy != "moe_stream" or len(experts) < 2:
+            return
+        b = lay["base"]
+        if lay["names"] == "stacked_up":
+            names = [b + "experts.up_proj", b + "experts.down_proj"]
+            if lay["mx"]:
+                names += [n + "_scale" for n in names]
+            self.W.prefetch([(n, e) for e in experts for n in names])
+        elif isinstance(lay["names"], tuple):
+            from concurrent.futures import ThreadPoolExecutor
+            todo = [f"{b}experts.{e}.{n}.weight" for e in experts for n in lay["names"]]
+            with ThreadPoolExecutor(8) as ex:
+                list(ex.map(lambda n: self.W.slab_named(n), todo))
+
+    def _add(self, pre: str, which: str, x: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
+        """Add a block's branch (attention or MLP output) to the residual stream: x + branch, or the learned
+        residual gate when the checkpoint has one."""
+        if self.res_gate:
+            name = pre + ("attention_residual_gate.weight" if which == "attn" else "feedforward_residual_gate.weight")
+            if self.W.has(name):
+                return residual_gate(branch, x, self.W.exact(name))
+        return x + branch
 
     # -------------------------------------------------------------- pieces
     def embed(self, ids: list[int]) -> torch.Tensor:
@@ -136,6 +284,13 @@ class RawLLM:
 
     def unembed(self, h: torch.Tensor, w_out=None) -> torch.Tensor:
         W = w_out if w_out is not None else self.unembed_weight()
+        held = self.W._held_device
+        if held is not None and (W.dtype != h.dtype or W.device != h.device):
+            # lockstep batch: the head moves to the device once for every prompt of the batch
+            key = "__unembed__#%d" % id(W)
+            if key not in held:
+                held[key] = W.to(h.device, h.dtype)
+            W = held[key]
         if W.dtype == h.dtype and W.device == h.device:
             out = h @ W.T
         else:
@@ -191,7 +346,8 @@ class RawLLM:
             x = apply_op(x, iv, ctx, 0, idx_of(iv))
         cap = ctx.capture
         if cap:
-            ctx.store.setdefault("resid_pre", {}).setdefault(p, []).append(to_host(x.detach().float()))
+            xr = x[-1:] if ctx.store.get("resid_last") else x
+            ctx.store.setdefault("resid_pre", {}).setdefault(p, []).append(to_host(xr.detach().float()))
 
         code = ctx.store.get("code", {}).get(p)
         if code is not None:
@@ -210,7 +366,7 @@ class RawLLM:
             attn_out = rms_norm(attn_out, self.norm_w(pre + "post_attention_layernorm.weight"), cfg.eps)
         for iv in ctx.active("attn_out"):
             attn_out = apply_op(attn_out, iv, ctx, 0, idx_of(iv))
-        x = x + attn_out
+        x = self._add(pre, "attn", x, attn_out)
         return self._mlp_and_finish(p, pre, x, attn_out, ctx, idx_of, cap)
 
     def _media_blocks(self, tokens: list[int], T: int, device) -> torch.Tensor | None:
@@ -353,7 +509,13 @@ class RawLLM:
         cap = ctx.capture
         l = int(pre.split(".")[2])
         hd, n_kv = cfg.layer_head_dim(l), cfg.layer_n_kv(l)
-        q_all = self._lin(h, pre + "self_attn.q_proj", ctx)
+        kv_lin = None
+        if self.fused_qkv:                        # one [q | k | v] projection
+            qkv = self._lin(h, pre + "self_attn.qkv_proj", ctx)
+            nq, nk = cfg.n_heads * hd, n_kv * hd
+            q_all, kv_lin = qkv[:, :nq], (qkv[:, nq:nq + nk], qkv[:, nq + nk:nq + 2 * nk])
+        else:
+            q_all = self._lin(h, pre + "self_attn.q_proj", ctx)
         gate = None
         if self.attn_gate:
             q_all = q_all.view(n, cfg.n_heads, 2 * hd)
@@ -363,7 +525,10 @@ class RawLLM:
             q = q_all.view(n, cfg.n_heads, hd).transpose(0, 1)
         src = cache.shared.get(p)                 # cross-layer KV sharing: this block has no k/v projections
         k = v = None
-        if src is None:
+        if src is None and kv_lin is not None:
+            k = kv_lin[0].reshape(n, n_kv, hd).transpose(0, 1)
+            v = kv_lin[1].reshape(n, n_kv, hd).transpose(0, 1)
+        elif src is None:
             k = self._lin(h, pre + "self_attn.k_proj", ctx).view(n, n_kv, hd).transpose(0, 1)
             if cfg.k_eq_v(l):                     # no v_proj: values are the (un-normed) keys
                 v = k
@@ -420,7 +585,7 @@ class RawLLM:
             V = cache.v[p].to(x.device)
         T = K.shape[1]
         pos_q, pos_k, inv_freq = self._rope_for_block(p, n, T, cache, ctx, l)
-        if cap:                                   # every query (pre-RoPE, fp16) + position by cache index, for the KV tab
+        if cap and not ctx.store.get("resid_last"):   # every query (pre-RoPE, fp16) + position, for the KV tab
             hist = ctx.store.setdefault("last_q", {}).setdefault(p, {})
             qs, qp = to_host(q.detach().to(torch.float16)), to_host(pos_q.detach().float())
             for i in range(n):
@@ -566,16 +731,18 @@ class RawLLM:
         if lay is not None:
             mlp_out = self._moe_mlp(p, lay, h2, ctx, idx_of, cap)
         else:
-            gate = h2 @ self._w(pre + "mlp.gate_proj.weight", ctx).T
             up = h2 @ self._w(pre + "mlp.up_proj.weight", ctx).T
-            neurons = self.act(gate) * up
+            if W.has(pre + "mlp.gate_proj.weight"):
+                neurons = self.act(h2 @ self._w(pre + "mlp.gate_proj.weight", ctx).T) * up
+            else:                                  # not gated: act(up)
+                neurons = self.act(up)
             neurons = self.neuron_hook(p, neurons, ctx, idx_of, cap)
             mlp_out = neurons @ self._w(pre + "mlp.down_proj.weight", ctx).T
         if self.sandwich:
             mlp_out = rms_norm(mlp_out, self.norm_w(pre + "post_feedforward_layernorm.weight"), cfg.eps)
         for iv in ctx.active("mlp_out"):
             mlp_out = apply_op(mlp_out, iv, ctx, 0, idx_of(iv))
-        x = x + mlp_out
+        x = self._add(pre, "mlp", x, mlp_out)
         if W.has(pre + "adapter.down.weight"):
             x = x + self.act(x @ self._w(pre + "adapter.down.weight", ctx).T) @ self._w(pre + "adapter.up.weight", ctx).T
         if W.has(pre + "layer_scalar"):          # per-layer rescaling of the whole residual stream
@@ -611,7 +778,11 @@ class RawLLM:
         m = self.cfg.moe
         n, d = h2.shape
         E = lay["n"]
-        logits = (h2 @ self._w(lay["router"], ctx).T).float()
+        sigmoid = m.get("score") == "sigmoid"
+        if sigmoid:                               # sigmoid routers are run in float32, as trained
+            logits = h2.float() @ self._w(lay["router"], ctx).float().T
+        else:
+            logits = (h2 @ self._w(lay["router"], ctx).T).float()
         for iv in ctx.active("router"):
             if iv.op == "route":
                 continue
@@ -633,16 +804,27 @@ class RawLLM:
                 one = dataclasses.replace(iv, neurons=",".join(map(str, ex))) if len(ex) < E else iv
                 logits = apply_op(logits, one, ctx, 0, idx)
         temp = (ctx.store.get("moe_temp") or {}).get(p)
-        probs = torch.softmax(logits / temp if temp else logits, -1)
+        scaled = logits / temp if temp else logits
+        if sigmoid:
+            # one independent score per expert; an optional bias (trained for load balance) shifts which experts are
+            # picked but not their weights
+            probs = torch.sigmoid(scaled)
+            choose = probs + self.W.exact(lay["base"] + "gate.e_score_correction_bias").float() if lay["bias"] else probs
+            choose = choose.masked_fill(logits <= -1e8, float("-inf"))           # banned experts are never picked
+        else:
+            probs = choose = torch.softmax(scaled, -1)
         if m.get("groups"):
             g, keep_g = m["groups"]
-            best = probs.view(n, g, E // g).amax(-1).topk(keep_g, -1).indices
+            best = choose.view(n, g, E // g).amax(-1).topk(keep_g, -1).indices
             ok = torch.zeros(n, g, dtype=torch.bool, device=probs.device).scatter_(1, best, True)
-            probs = probs * ok[:, :, None].expand(n, g, E // g).reshape(n, E)
+            ok = ok[:, :, None].expand(n, g, E // g).reshape(n, E)
+            probs = probs * ok
+            choose = choose.masked_fill(~ok, float("-inf")) if sigmoid else probs
         k = max(1, min(E, int((ctx.store.get("moe_k") or {}).get(p) or m["k"])))
-        w, sel = probs.topk(k, -1)
+        sel = choose.topk(k, -1).indices
+        w = probs.gather(1, sel)
         if m["norm_topk"]:
-            w = w / w.sum(-1, keepdim=True)
+            w = w / (w.sum(-1, keepdim=True) + (1e-20 if sigmoid else 0.0))
         if m.get("scale", 1.0) != 1.0:
             w = w * m["scale"]
         for iv in ctx.active("router"):
@@ -672,7 +854,11 @@ class RawLLM:
         out = torch.zeros_like(h2)
 
         def scoped(hook, e, rows, t):
-            for iv in ctx.active(hook):
+            ivs = ctx.active(hook)
+            if not ivs:
+                return t
+            rows = rows.tolist() if torch.is_tensor(rows) else rows
+            for iv in ivs:
                 if hook == "mlp_neurons" and (iv.experts or "all").strip().lower() in ("all", "*", ""):
                     continue
                 if e not in self.expert_ids(iv.experts, lay):
@@ -683,22 +869,42 @@ class RawLLM:
                     t = apply_op(t, iv, ctx, 0, loc)
             return t
 
-        for e in sel.unique().tolist():
-            rows, slot = torch.where((sel == e) & (w != 0))
-            if not rows.numel():
-                continue
-            he = h2[rows]
-            g, u, dn = self.expert_weights(lay, e, ctx)
-            neurons = scoped("mlp_neurons", e, rows.tolist(), self.act(he @ g.T) * (he @ u.T))
-            oe = scoped("expert_out", e, rows.tolist(), neurons @ dn.T)
-            oe = oe * w[rows, slot, None].to(oe.dtype)
-            out.index_add_(0, rows, oe)
-            if parts is not None:
-                parts[rows.cpu(), slot.cpu()] = oe.detach().to(torch.float16).cpu()
+        x_norm = self.W.exact(lay["base"] + "experts.post_expert_norm.weight") if lay.get("expert_norm") else None
+        pooled = None
+        mb = self._moe_batch
+        if mb is not None:
+            # lockstep batch: prompts with no per-expert hooks pool their tokens, so each expert runs once for all
+            plain = not keep and not any(ctx.active(h) for h in ("mlp_neurons", "expert_out", "weights"))
+            pooled = mb.submit((h2, sel, w) if plain else None,
+                               lambda items: self._experts_pooled(lay, items, E, x_norm))
+        if pooled is not None:
+            out = pooled
+        else:
+            used = [e for e in sel[w != 0].unique().tolist() if 0 <= e < E]
+            self.prefetch_experts(lay, used)
+            for e in used:
+                rows, slot = torch.where((sel == e) & (w != 0))
+                if not rows.numel():
+                    continue
+                he = h2[rows]
+                g, u, dn = self.expert_weights(lay, e, ctx)
+                up = he @ u.T
+                neurons = scoped("mlp_neurons", e, rows, self.act(he @ g.T) * up if g is not None else self.act(up))
+                oe = neurons @ dn.T
+                if x_norm is not None:               # each expert's output is RMS-normalised with its own gain
+                    oe = rms_norm(oe, x_norm[e], self.cfg.eps)
+                oe = scoped("expert_out", e, rows, oe)
+                oe = oe * w[rows, slot, None].to(oe.dtype)
+                out.index_add_(0, rows, oe)
+                if parts is not None:
+                    parts[rows.cpu(), slot.cpu()] = oe.detach().to(torch.float16).cpu()
         shared = None
         if lay["shared"] and p not in (ctx.store.get("moe_noshared") or ()):
             g, u, dn = self.expert_weights(lay, "shared", ctx)
-            shared = (self.act(h2 @ g.T) * (h2 @ u.T)) @ dn.T
+            up = h2 @ u.T
+            shared = (self.act(h2 @ g.T) * up if g is not None else self.act(up)) @ dn.T
+            if lay.get("shared_norm"):
+                shared = rms_norm(shared, self.norm_w(f"{lay['base']}{lay['shared_name']}.norm.weight"), self.cfg.eps)
             if lay["shared_gate"]:
                 shared = shared * torch.sigmoid(h2 @ self._w(lay["base"] + "shared_expert_gate.weight", ctx).T)
             shared = scoped("expert_out", E, list(range(n)), shared)
@@ -733,7 +939,8 @@ class RawLLM:
         st["mlp"].append(to_host(mlp_out.detach().float().norm(dim=-1)) if mlp_out is not None else zero)
         st["resid"].append(to_host(x.detach().float().norm(dim=-1)))
         if cap:
-            ctx.store.setdefault("resid_post", {}).setdefault(p, []).append(to_host(x.detach().float()))
+            xr = x[-1:] if ctx.store.get("resid_last") else x
+            ctx.store.setdefault("resid_post", {}).setdefault(p, []).append(to_host(xr.detach().float()))
             if ctx.store.get("want_parts", False):
                 for key, t in (("attn_out", attn_out), ("mlp_out", mlp_out)):
                     if t is not None:

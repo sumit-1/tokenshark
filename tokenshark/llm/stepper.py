@@ -61,6 +61,7 @@ class Stepper:
         self._attn_capture_setup(planned + sum(len(c) for c in prefixes))
         ctx.store["want_neurons"] = planned * ad.cfg.inter * S_ * 2 < int(p.get("neuron_budget_mb", 512)) * 2**20
         ctx.store["want_parts"] = planned * ad.cfg.hidden * S_ * 8 < int(p.get("parts_budget_mb", 768)) * 2**20
+        ctx.store["resid_last"] = str(p.get("resid_rows") or "all").lower() == "last"
         if ad.cfg.moe:
             n_moe = sum(1 for l in plan.schedule if l in self.model.moe_layers)
             ctx.store["want_experts"] = (planned * ad.cfg.moe["k"] * ad.cfg.hidden * n_moe * 2
@@ -325,7 +326,7 @@ class Stepper:
         self.bp += 1
         if self.bp == len(sched):                 # end of the stack: final norm + unembed
             self.ctx.store.pop("chunk_origin", None)
-            h = self.x
+            h = self.x[-1:] if self.ctx.store.get("resid_last") else self.x   # lean capture: next-token logits only
             if "final_norm" in self.box_code or "lm_head" in self.box_code:
                 from ..blockcode import run_final_norm, run_lm_head
                 h = (run_final_norm(self.model, self.box_code["final_norm"], h, self.ctx)

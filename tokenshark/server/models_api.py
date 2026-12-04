@@ -13,8 +13,9 @@ from .app import _require_model, app
 
 class LoadReq(BaseModel):
     model_id: str
-    policy: str = "auto"        # auto | device | cpu | disk
+    policy: str = "auto"        # auto | device | cpu | disk | moe_stream
     keep_layers: int = 0
+    placement: dict | None = None   # moe_stream options: {"where": {class: tier}, "device_gb", "ram_gb", "expert_cache_gb"}
 
 
 class SpecReq(BaseModel):
@@ -131,13 +132,16 @@ def add_model(req: SpecReq):
 def load(req: LoadReq):
     if LOADED.status.startswith(("loading", "downloading", "locating", "copying")):
         raise HTTPException(409, "A model is already loading.")
-    if req.policy not in ("auto", "device", "cpu", "disk"):
-        raise HTTPException(400, "policy must be auto, device, cpu or disk")
+    if req.policy not in ("auto", "device", "cpu", "disk", "moe_stream"):
+        raise HTTPException(400, "policy must be auto, device, cpu, disk or moe_stream")
+    tiers = ("device", "cpu", "disk")
+    if req.placement and any(v not in tiers for v in (req.placement.get("where") or {}).values()):
+        raise HTTPException(400, "placement.where values must be device, cpu or disk")
     LOADED.status = f"loading {req.model_id}"
 
     def work():
         try:
-            LOADED.load(req.model_id, req.policy, max(0, req.keep_layers))
+            LOADED.load(req.model_id, req.policy, max(0, req.keep_layers), placement=req.placement)
         except Exception:
             import traceback
             traceback.print_exc()

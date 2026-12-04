@@ -17,7 +17,16 @@
       <option value="device">all in GPU VRAM (fastest)</option>
       <option value="cpu">all in System RAM (stream → GPU)</option>
       <option value="disk">stream from disk (lowest RAM)</option>
+      <option value="moe_stream">MoE stream: router + shared on GPU, experts from disk</option>
     </select></label>
+  <span id="moe-opts" class="inline" style="display:none" title="Mixture-of-experts streaming: routers and norms always sit on the GPU; the routed experts are read from disk when a token picks them, through an LRU cache in RAM.">
+    <label class="inline" title="Where the shared experts (used by every token) live. GPU fills first, then RAM.">shared
+      <select id="moe-shared"><option value="device">GPU</option><option value="cpu">RAM</option><option value="disk">disk</option></select></label>
+    <label class="inline" title="Where the attention weights live.">attn
+      <select id="moe-attn"><option value="cpu">RAM</option><option value="device">GPU</option><option value="disk">disk</option></select></label>
+    <label class="inline" title="RAM kept for recently used experts (GB). 0 = auto (30% of the RAM budget, at most 16 GB).">expert cache GB
+      <input id="moe-cache" type="number" value="0" min="0" step="1" style="width:52px"></label>
+  </span>
   <label class="inline" title="Pin the first N transformer blocks permanently in GPU VRAM when using System RAM or disk">GPU layers <input id="keep" type="number" value="0" min="0" style="width:52px"></label>
   <button id="load" class="primary">Load</button>
   <button id="unload">Unload</button>

@@ -464,7 +464,7 @@ TOOLS = {
     "status": _tool(t_status, "Is the app running, which model is loaded (layers, width, heads), LoRA / quantization in force.", {}),
     "list_models": _tool(t_list_models, "Models the app can load (id, size, whether already downloaded).", {}),
     "load_model": _tool(t_load_model, "Load a model in the app (downloads it on first use). Small models: qwen2.5-0.5b-instruct, smollm2-360m-instruct.",
-                        {"model_id": S, "policy": {**S, "enum": ["auto", "device", "cpu", "disk"]}}, ["model_id"]),
+                        {"model_id": S, "policy": {**S, "enum": ["auto", "device", "cpu", "disk", "moe_stream"]}}, ["model_id"]),
     "get_workspace": _tool(t_get_workspace, "Inspect the unified shared browser view: current prompt, system prompt, KV overrides, interceptors, active run, and open tab.", {}),
     "edit_flow": _tool(t_edit_flow, "Modify the live shared flow in the user's browser (wire KV overrides, interceptors, bypasses, or switch tabs) so all users and the LLM see the exact same canvas immediately.",
                        {"prompt": S, "system": S, "prefill": S, "chat": Bo, "max_new_tokens": I, "temperature": N, "top_k": I, "top_p": N, "seed": I,

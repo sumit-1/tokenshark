@@ -38,9 +38,20 @@ $('#del-files').onclick = async () => {
 
 $('#model').addEventListener('change', showModelNotes)
 
+const syncMoeOpts = () => { $('#moe-opts').style.display = $('#policy').value === 'moe_stream' ? '' : 'none' }
+$('#policy').addEventListener('change', syncMoeOpts)
+
+function placement() {
+  if ($('#policy').value !== 'moe_stream') return null
+  const out = { where: { shared: $('#moe-shared').value, attn: $('#moe-attn').value } }
+  if (+$('#moe-cache').value > 0) out.expert_cache_gb = +$('#moe-cache').value
+  return out
+}
+
 $('#load').onclick = async () => {
   try {
-    await POST('/api/load', { model_id: $('#model').value, policy: $('#policy').value, keep_layers: +$('#keep').value || 0 })
+    await POST('/api/load', { model_id: $('#model').value, policy: $('#policy').value, keep_layers: +$('#keep').value || 0,
+                              placement: placement() })
     pollStatus(true)
   } catch (e) { toast(e.message, 'error') }
 }
@@ -68,7 +79,8 @@ export async function pollStatus(loading) {
   $('#stale').style.display = st.stale ? '' : 'none'
   const m = st.model
   const w = m?.weights?.policy ? m.weights : (m?.weights?.unet || m?.weights?.transformer)
-  const polMap = { device: 'in VRAM', cpu: 'in System RAM', disk: 'from disk' }
+  const polMap = { device: 'in VRAM', cpu: 'in System RAM', disk: 'from disk',
+                   moe_stream: `MoE stream (GPU ${w?.gpu_gb ?? '?'} GB, experts from disk)` }
   const polDesc = w?.policy ? (polMap[w.policy] || w.policy) + (w.keep_layers ? ` + ${w.keep_layers} GPU layers` : '') : ''
   $('#status').innerHTML = `<b>${esc(st.device)}</b> · ${esc(st.dtype)} · ${m ? `${esc(m.model_id)} · weights ${esc(polDesc)} (${w?.total_gb ?? '?'} GB)` : esc(st.status)}`
   $('#status').className = 'pill ' + (st.status === 'error' ? 'bad' : st.status === 'ready' ? 'ok' : 'busy')

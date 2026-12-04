@@ -233,7 +233,7 @@ def _num(v, default, cast=float):
 
 
 CAPTURE_KEYS = ("attn_budget_mb", "neuron_budget_mb", "parts_budget_mb", "expert_budget_mb", "attn_layers",
-                "attn_queries")
+                "attn_queries", "resid_rows")
 
 
 def _llm_params(nodes: dict, edges: list, find_kind, chain: list, caps: dict) -> dict:

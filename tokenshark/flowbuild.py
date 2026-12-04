@@ -129,16 +129,21 @@ class FlowBuilder:
 
     def capture(self, attn_budget_mb: int | None = None, neuron_budget_mb: int | None = None,
                 parts_budget_mb: int | None = None, expert_budget_mb: int | None = None,
-                attn_layers: str | None = None, attn_queries: str | None = None):
+                attn_layers: str | None = None, attn_queries: str | None = None, resid_rows: str | None = None):
         """What the run records. Budgets are upper bounds in MB for each kind of capture (0 = record none; a run
         over a budget records none of that kind and says so in run.notes). attn_layers: schedule positions whose
         attention is kept ("all", "5,11", "10:14"). attn_queries: "all" keeps [heads, T, T]; "last" keeps one row
-        per forward pass (the token being predicted), far smaller at long contexts."""
+        per forward pass (the token being predicted), far smaller at long contexts. resid_rows: "all" keeps the
+        residual stream of every token before and after every block; "last" only the last token of each forward
+        pass (enough for the final logits and a logit lens of the predicted token, and far smaller for big models
+        and batches) and no per-query history for the KV tab."""
         if attn_queries is not None and str(attn_queries).lower() not in ("all", "last"):
             raise ValueError('attn_queries must be "all" or "last".')
+        if resid_rows is not None and str(resid_rows).lower() not in ("all", "last"):
+            raise ValueError('resid_rows must be "all" or "last".')
         return self._set("sampler", attn_budget_mb=attn_budget_mb, neuron_budget_mb=neuron_budget_mb,
                          parts_budget_mb=parts_budget_mb, expert_budget_mb=expert_budget_mb,
-                         attn_layers=attn_layers, attn_queries=attn_queries)
+                         attn_layers=attn_layers, attn_queries=attn_queries, resid_rows=resid_rows)
 
     def rope_step(self, stride: float | None = None, prompt_scale: float | None = None):
         """Change how RoPE positions advance per generation step (stride=0 freezes decode position; stride=50

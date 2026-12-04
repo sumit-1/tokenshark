@@ -24,17 +24,19 @@ class LLMAdapter(LLMAnalysisMixin):
         self.spec = spec
         from ..weights import report_phase
         report_phase("reading config")
-        self.model = RawLLM(root, device, dtype, policy, keep_layers, arch)
+        self.model = RawLLM(root, device, dtype, policy, keep_layers, arch, spec.get("placement"))
         report_phase("loading tokenizer")
         self.tok = LLMTokenizer(root)
         self.cfg = self.model.cfg
         self.device = device
-        self.cache_device = device if self.model.W.policy == "device" else "cpu"
+        self.cache_device = device if self.model.W.policy in ("device", "moe_stream") else "cpu"
         self.media: MediaEncoder | None = arch.media_encoder(self.model) if arch is not None else None
         self._media_cache = None
 
     def _mlp_label(self) -> str:
         act = self.cfg.act
+        if not self.model.gated_mlp:
+            return {"relu2": "squared-ReLU MLP"}.get(act, f"{act} MLP")
         return "SwiGLU" if act == "silu" else "GeGLU" if act.startswith("gelu") else f"{act} GLU"
 
     def _attn_label(self, l: int | None = None) -> str:
@@ -101,6 +103,7 @@ class LLMAdapter(LLMAnalysisMixin):
             "norm": "RMSNorm (pre + post)" if self.model.sandwich else "RMSNorm",
             "block_sub": f"{self._attn_label()} · {mlp}",
             "moe": ({"n_experts": c.moe["n"], "top_k": c.moe["k"], "norm_topk": c.moe["norm_topk"],
+                     "score": c.moe.get("score", "softmax"), "scale": c.moe.get("scale", 1.0),
                      "expert_d_ff": c.moe["inter"], "layers": sorted(self.model.moe_layers),
                      "shared": any(v["shared"] for v in self.model.moe_layers.values())} if c.moe else None),
             "has_chat_template": bool(self.tok.chat_template),
@@ -517,15 +520,54 @@ class LLMAdapter(LLMAnalysisMixin):
                     break
                 min_bp = min(st.bp for st in active)
                 with W.hold_device():
-                    for st in active:
-                        if st.bp == min_bp:
-                            st.step_block()
+                    self.step_lockstep([st for st in active if st.bp == min_bp])
             host_sync()
         out = [st.finish() for st in steppers]
         del steppers
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         return out
+
+    def step_lockstep(self, group: list) -> None:
+        """Step one block of several steppers (call inside W.hold_device()). When that block is a mixture of experts,
+        each stepper runs in its own thread and their tokens meet at the routed experts (model.MoEBatch), so every
+        expert is read and dequantised once for the whole group instead of once per prompt."""
+        m = self.model
+        moe = getattr(m, "moe_layers", None) or {}
+
+        def layer_of(st):
+            sch = st.plan.schedule
+            return sch[st.bp] if 0 <= st.bp < len(sch) else None
+        if len(group) < 2 or not any(layer_of(st) in moe for st in group):
+            for st in group:
+                st.step_block()
+            return
+        import threading
+        from .model import MoEBatch
+        mb, errs = MoEBatch(len(group)), []
+
+        def work(st):
+            try:
+                with torch.no_grad():
+                    st.step_block()
+            except BaseException as e:  # noqa: BLE001
+                errs.append(e)
+            finally:
+                with mb.cv:
+                    left = threading.get_ident() not in mb.seen
+                if left:
+                    mb.leave()
+        m._moe_batch = mb
+        try:
+            threads = [threading.Thread(target=work, args=(st,), daemon=True) for st in group]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            m._moe_batch = None
+        if errs:
+            raise errs[0]
 
     def _collect(self, ctx, plan, seq, n_prefix):
         host_sync()                              # captures copied asynchronously (engine.to_host) have all landed

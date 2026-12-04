@@ -265,11 +265,15 @@ class Lab:
     """A loaded model plus the tools to run and take it apart."""
 
     def __init__(self, model: str, device: str = "auto", dtype: str = "auto", policy: str = "auto",
-                 keep_layers: int = 0, download: bool = True, keep_runs: int | None = 16):
+                 keep_layers: int = 0, download: bool = True, keep_runs: int | None = 16,
+                 placement: dict | None = None):
         """model: a registry id, a folder on disk, or "hf:<org>/<repo>" for any Hugging Face repo.
         device / dtype: "auto" uses TOKENSHARK_DEVICE / TOKENSHARK_DTYPE or the best available; the choice stays on
         this Lab (nothing global is changed). keep_runs: how many finished runs lab.runs keeps (oldest dropped
-        first; None = all). Each run holds its captures, which can be gigabytes at long contexts."""
+        first; None = all). Each run holds its captures, which can be gigabytes at long contexts.
+        policy "moe_stream" (mixture-of-experts models): routers + norms on the GPU, shared experts on the GPU as far
+        as it fits, attention in RAM, routed experts streamed from disk; `placement` tunes it:
+        {"where": {"shared": "device", "attn": "cpu", ...}, "device_gb": 9, "ram_gb": 30, "expert_cache_gb": 12}."""
         from .registry import get_spec
         from .weights import resolve_model_dir
         self.device = pick_device(None if device == "auto" else device)
@@ -280,6 +284,8 @@ class Lab:
             spec = {"id": p.name, "path": str(p), "family": "t2i" if (p / "model_index.json").exists() else "causal_lm"}
         else:
             spec = get_spec(model)
+        if placement:
+            spec = {**spec, "placement": placement}
         self.spec, self.model_id = spec, spec["id"]
         root = resolve_model_dir(spec, download)
         self.plugin = find_plugin_for(root, spec)

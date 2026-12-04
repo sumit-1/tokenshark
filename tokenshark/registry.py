@@ -103,8 +103,13 @@ class Loaded:
         self.device = pick_device()
         self.dtype = pick_dtype(self.device)
 
-    def load(self, model_id: str, policy: str = "auto", keep_layers: int = 0, allow_download: bool = True):
+    def load(self, model_id: str, policy: str = "auto", keep_layers: int = 0, allow_download: bool = True,
+             placement: dict | None = None):
+        """placement: options of the 'moe_stream' weights policy (weights.WeightStore), passed to the adapter in the
+        spec."""
         spec = get_spec(model_id)
+        if placement:
+            spec = {**spec, "placement": placement}
         with self.lock:
             self.status, self.error = f"loading {model_id}", None
             self.unload()

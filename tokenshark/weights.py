@@ -15,6 +15,8 @@ Where that tensor lives is a policy, so the same model code runs on a big GPU or
 from __future__ import annotations
 
 import contextlib
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import json
 import os
@@ -94,6 +96,20 @@ _DT_TORCH = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32,
              "F8_E5M2": getattr(torch, "float8_e5m2", torch.uint8)}
 
 
+_PIN = None
+
+
+def _pin_slabs() -> bool:
+    """Read expert slabs into page-locked memory (TOKENSHARK_PIN_SLABS=1, needs CUDA). Off by default: PyTorch's
+    pinned-memory allocator rounds each block up to a power of two, so a cache of 16.7 MB slabs takes twice its
+    budget in RAM that cannot be paged out, for a small gain in copy speed."""
+    global _PIN
+    if _PIN is None:
+        import os
+        _PIN = torch.cuda.is_available() and os.environ.get("TOKENSHARK_PIN_SLABS", "0") == "1"
+    return _PIN
+
+
 class _SafetensorsFile:
     """Minimal safetensors reader using ordinary file reads - no memory map.
 
@@ -111,29 +127,70 @@ class _SafetensorsFile:
         self.base = 8 + n
         self.meta = header                      # name -> {"dtype", "shape", "data_offsets": [start, end]}
         self.lock = threading.Lock()
-        self.fh = open(path, "rb", buffering=0)
+        self._local = threading.local()         # one file handle per thread: parallel reads of one shard
 
     def keys(self):
         return self.meta.keys()
 
+    def close(self):
+        """Close this thread's handle (other threads' handles close when they are garbage-collected)."""
+        fh = getattr(self._local, "fh", None)
+        if fh is not None:
+            fh.close()
+            self._local.fh = None
+
     def shape(self, name):
         return tuple(self.meta[name]["shape"])
+
+    def dtype(self, name) -> str:
+        return self.meta[name]["dtype"]
 
     def nbytes(self, name):
         a, b = self.meta[name]["data_offsets"]
         return b - a
 
     def _read_range(self, start: int, length: int) -> bytearray:
+        fh = getattr(self._local, "fh", None)
+        if fh is None:
+            fh = self._local.fh = open(self.path, "rb", buffering=0)
         buf = bytearray(length)
-        with self.lock:
-            self.fh.seek(self.base + start)
-            view, got = memoryview(buf), 0
-            while got < length:
-                r = self.fh.readinto(view[got:])
-                if not r:
-                    raise IOError(f"unexpected end of {self.path}")
-                got += r
+        fh.seek(self.base + start)
+        view, got = memoryview(buf), 0
+        while got < length:
+            r = fh.readinto(view[got:])
+            if not r:
+                raise IOError(f"unexpected end of {self.path}")
+            got += r
         return buf
+
+    def get_slab(self, name, i: int) -> torch.Tensor:
+        """Entry i along the first dimension of a stacked tensor (one expert of [experts, ...]), read alone."""
+        m = self.meta[name]
+        a, b = m["data_offsets"]
+        n0 = m["shape"][0]
+        if not 0 <= i < n0:
+            raise IndexError(f"{name}: index {i} outside 0..{n0 - 1}")
+        size = (b - a) // n0
+        dt = _DT_TORCH[m["dtype"]]
+        if _pin_slabs():
+            # read straight into page-locked memory: the copy to the GPU is then a full-speed DMA (pageable
+            # memory goes through a staging copy at a fraction of that), and the buffer is not zero-filled first
+            t = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+            self._read_into(a + i * size, memoryview(t.numpy()))
+            return t.view(dt).reshape(m["shape"][1:])
+        return torch.frombuffer(self._read_range(a + i * size, size), dtype=dt).reshape(m["shape"][1:])
+
+    def _read_into(self, start: int, view: memoryview):
+        fh = getattr(self._local, "fh", None)
+        if fh is None:
+            fh = self._local.fh = open(self.path, "rb", buffering=0)
+        fh.seek(self.base + start)
+        got, length = 0, len(view)
+        while got < length:
+            r = fh.readinto(view[got:])
+            if not r:
+                raise IOError(f"unexpected end of {self.path}")
+            got += r
 
     def get(self, name) -> torch.Tensor:
         m = self.meta[name]
@@ -154,16 +211,60 @@ class _SafetensorsFile:
         return torch.stack(out) if out else torch.empty(0, cols, dtype=dt)
 
 
+_ROUTER_RE = re.compile(r"\.(mlp|block_sparse_moe)\.gate\.(weight|e_score_correction_bias)$")
+
+
+def weight_class(name: str) -> str:
+    """What a tensor is, from its (canonical) name - used by the tiered 'moe_stream' placement:
+    router · norm · shared · experts · attn · mlp · embed · head · other."""
+    if _ROUTER_RE.search(name):
+        return "router"
+    if "post_expert_norm" in name or "residual_gate" in name or name.endswith("layer_scalar"):
+        return "norm"
+    if ".shared_expert" in name:
+        return "shared"
+    if ".experts." in name:
+        return "experts"
+    if re.search(r"norm[^.]*\.weight$", name):
+        return "norm"
+    if ".self_attn." in name or ".linear_attn." in name:
+        return "attn"
+    if ".mlp." in name or ".block_sparse_moe." in name or ".adapter." in name:
+        return "mlp"
+    if "embed_tokens" in name:
+        return "embed"
+    if name.startswith("lm_head"):
+        return "head"
+    return "other"
+
+
+# Defaults of the 'moe_stream' policy: where each class of weight lives. Routers, norms and shared experts are
+# small or used by every token, so they go to the GPU first; attention and dense MLPs stay in RAM; the routed
+# experts are read from disk when a token picks them, through an LRU cache in RAM.
+MOE_STREAM_DEFAULTS = {"router": "device", "norm": "device", "shared": "device", "attn": "cpu", "mlp": "cpu",
+                       "head": "cpu", "embed": "disk", "other": "cpu", "experts": "disk"}
+_CLASS_ORDER = ("router", "norm", "other", "shared", "head", "attn", "mlp", "embed")
+
+
 class WeightStore:
     def __init__(self, root: str | Path, device: str, dtype: torch.dtype, policy: str = "auto",
                  keep_layers: int = 0, name_map: dict[str, str] | None = None,
                  transform: Callable[[str, torch.Tensor], torch.Tensor] | None = None, files: list[Path] | None = None,
-                 skip_prefixes: tuple[str, ...] = ()):
+                 skip_prefixes: tuple[str, ...] = (), rename: Callable[[list[str]], dict[str, str]] | None = None,
+                 placement: dict | None = None):
+        """rename: builds name_map from the checkpoint's keys (model plugins whose checkpoints use their own names).
+        placement: options of the 'moe_stream' policy - {"where": {class: device|cpu|disk}, "device_gb",
+        "ram_gb", "expert_cache_gb"} (see weight_class / MOE_STREAM_DEFAULTS)."""
         self.root = Path(root)
         self.device = device
         self.dtype = dtype
         self.name_map = name_map            # canonical name -> name in the checkpoint (None = identity)
         self.transform = transform
+        self.placement = dict(placement or {})
+        self.tier: dict[str, str] = {}      # moe_stream: where each canonical weight ended up
+        self._xcache: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()   # LRU of streamed expert weights
+        self._xbytes = 0
+        self.xstats = {"hits": 0, "misses": 0, "bytes_read": 0, "seconds": 0.0}
         self.keep_layers = keep_layers
         self.lock = threading.Lock()
         self._handles: dict[Path, object] = {}
@@ -172,12 +273,16 @@ class WeightStore:
         self._resident: dict[str, torch.Tensor] = {}
         self._held: dict[str, torch.Tensor] | None = None
         self._held_device: dict[str, torch.Tensor] | None = None
+        self._held_xbytes, self._held_xbudget = 0, 0
+        self._fill_lock = threading.RLock()
         self._lora = None                   # optional LoRAOverlay attached to this store
         self._quant = None                  # optional QuantOverlay (rounds block weights to a few bits)
         self._extra: dict[str, torch.Tensor] = {}   # weights that are not in the files: added blocks, adapter layers
         self.bytes_read = 0
         report_phase(f"opening weight files in {self.root}")
         self._discover(files)
+        if rename is not None:
+            self.name_map = rename(list(self._index))
         # Multimodal checkpoints keep the language model under model.language_model.* (vision under model.visual.*,
         # multi-token-prediction heads under mtp.*). Model code always asks for model.layers.… names.
         self.alias = None
@@ -190,8 +295,161 @@ class WeightStore:
         report_phase(f"weights: {self.total_bytes / 2**30:.1f} GB in {len(set(self._index.values()))} files · policy "
                      f"'{self.policy}'" + (" (nothing preloaded: each block is read from disk when it runs)"
                                            if self.policy == "disk" and not keep_layers else ""))
-        if self.policy in ("device", "cpu") or keep_layers:
+        if self.policy == "moe_stream":
+            self._place_tiered()
+        elif self.policy in ("device", "cpu") or keep_layers:
             self._preload()
+
+    # ---------------------------------------------------------------- moe_stream: tiered placement + expert cache
+    def _place_tiered(self):
+        """Every weight gets a tier from its class (placement["where"], defaults MOE_STREAM_DEFAULTS). GPU and RAM
+        have byte budgets; a weight that does not fit its tier drops to the next one (device → cpu → disk).
+        Classes are placed in _CLASS_ORDER, layers in order, so the first blocks win when a budget runs out."""
+        where = {**MOE_STREAM_DEFAULTS, **(self.placement.get("where") or {})}
+        if self.device != "cuda":
+            where = {k: ("cpu" if v == "device" else v) for k, v in where.items()}
+        gb = 2 ** 30
+        if self.device == "cuda":
+            free, _ = torch.cuda.mem_get_info()
+            dev_budget = float(self.placement.get("device_gb") or max(0.0, free / gb - 2.5)) * gb
+        else:
+            dev_budget = 0.0
+        ram_budget = float(self.placement.get("ram_gb") or _available_ram_bytes() * 0.55 / gb) * gb
+        self.placement.setdefault("expert_cache_gb", max(1.0, min(16.0, ram_budget / gb * 0.3)))
+        names = [k for k in self._all_names()]
+        cls = {k: weight_class(k) for k in names}
+        rank = {c: i for i, c in enumerate(_CLASS_ORDER)}
+        order = sorted((k for k in names if cls[k] != "experts"),
+                       key=lambda k: (rank.get(cls[k], 99), self._layer_of(k) or 0, k))
+        # the expert cache comes out of the RAM budget first
+        left = {"device": dev_budget, "cpu": ram_budget - float(self.placement["expert_cache_gb"]) * gb}
+        plan = []
+        for k in order:
+            size = self._nbytes(self._src(k))
+            tier = where.get(cls[k], "cpu")
+            if size >= 64 * 2 ** 20 and tier in ("device", "cpu"):      # small tensors always fit
+                if tier == "device" and left["device"] < size:
+                    tier = "cpu"
+                if tier == "cpu" and left["cpu"] < size:
+                    tier = "disk"
+            if tier in left:
+                left[tier] -= size
+            self.tier[k] = tier
+            if tier != "disk":
+                plan.append((k, tier))
+        for k in names:
+            if cls[k] == "experts":
+                self.tier[k] = "disk"
+        total = sum(self._nbytes(self._src(k)) for k, _ in plan)
+        report_phase(f"moe_stream: {total / gb:.1f} GB resident (GPU {sum(self._nbytes(self._src(k)) for k, t in plan if t == 'device') / gb:.1f} GB), "
+                     f"experts streamed from disk through a {self.placement['expert_cache_gb']:.1f} GB RAM cache")
+        done, t0, last = 0, time.time(), 0.0
+        for k, tier in plan:
+            target = self.device if tier == "device" else "cpu"
+            raw = self._read(self._src(k))
+            if raw.is_floating_point() and raw.numel() * raw.element_size() < 4 * 2 ** 20:
+                # small tensors (norms, routers' biases, residual gates) keep their stored precision
+                self._resident[k] = (self.transform(k, raw) if self.transform else raw).to(target)
+            else:
+                self._resident[k] = self._prepare(k, raw, target, True)
+            done += self._nbytes(self._src(k))
+            now = time.time()
+            if now - last > 0.3 or done == total:
+                report_bytes(done, total, done / max(now - t0, 1e-6), "weights → GPU / RAM")
+                last = now
+
+    def _cache_put(self, key, t: torch.Tensor):
+        nb = t.numel() * t.element_size()
+        limit = float(self.placement.get("expert_cache_gb") or 0) * 2 ** 30
+        with self.lock:
+            if key in self._xcache:
+                return
+            self._xcache[key] = t
+            self._xbytes += nb
+            while self._xbytes > limit and self._xcache:
+                _, old = self._xcache.popitem(last=False)
+                self._xbytes -= old.numel() * old.element_size()
+
+    def _cache_get(self, key):
+        with self.lock:
+            t = self._xcache.get(key)
+            if t is not None:
+                self._xcache.move_to_end(key)
+            return t
+
+    def slab(self, name: str, i: int) -> torch.Tensor:
+        """Entry i of a stacked tensor [n, ...] in its stored dtype on the CPU (one expert of a stacked expert
+        weight), without reading the rest. Streamed weights go through the expert cache."""
+        t = self._resident.get(name)
+        if t is not None:
+            return t[i]
+        key = (name, i)
+        hit = self._cache_get(key)
+        if hit is not None:
+            self.xstats["hits"] += 1
+            return hit
+        t0 = time.time()
+        src = self._src(name)
+        if self._pth:
+            t = self._pth[src][i]
+        else:
+            t = self._handles[self._index[src]].get_slab(src, i)
+        nb = t.numel() * t.element_size()
+        self.bytes_read += nb
+        self.xstats["misses"] += 1
+        self.xstats["bytes_read"] += nb
+        self.xstats["seconds"] += time.time() - t0
+        if self.policy == "moe_stream" or self._held is not None:
+            self._cache_put(key, t)
+        return t
+
+    def slab_named(self, name: str) -> torch.Tensor:
+        """A whole (per-expert) weight in its stored dtype on the CPU, through the expert cache."""
+        t = self._cache_get((name, None))
+        if t is not None:
+            self.xstats["hits"] += 1
+            return t
+        src = self._src(name)
+        if src not in self._index:
+            raise KeyError(f"weight '{src}' not found")
+        t0 = time.time()
+        t = self._prepare(name, self._read(src), "cpu", compact=True)
+        self.xstats["misses"] += 1
+        self.xstats["bytes_read"] += t.numel() * t.element_size()
+        self.xstats["seconds"] += time.time() - t0
+        self._cache_put((name, None), t)
+        return t
+
+    def prefetch(self, items: list[tuple[str, int]], workers: int = 8):
+        """Read many expert slabs at once (NVMe drives are fastest with many reads in flight)."""
+        todo = [(n, i) for n, i in items if self._cache_get((n, i)) is None and n not in self._resident]
+        if len(todo) < 2 or self.policy != "moe_stream":
+            return
+        with ThreadPoolExecutor(min(workers, len(todo))) as ex:
+            list(ex.map(lambda a: self.slab(*a), todo))
+
+    def dtype_of(self, name: str) -> str | None:
+        src = self._src(name)
+        if src not in self._index:
+            return None
+        if self._pth:
+            return str(self._pth[src].dtype).replace("torch.", "")
+        return self._handles[self._index[src]].dtype(src)
+
+    def exact(self, name: str) -> torch.Tensor:
+        """The weight on the compute device in its stored precision (e.g. a float32 router bias stays float32)."""
+        t = self._resident.get(name)
+        if t is None:
+            t = self._read(self._src(name))
+            if self.transform is not None:
+                t = self.transform(name, t)
+        return t.to(self.device)
+
+    def cache_info(self) -> dict:
+        return {"expert_cache_gb": round(self._xbytes / 2 ** 30, 2),
+                "expert_cache_limit_gb": round(float(self.placement.get("expert_cache_gb") or 0), 2),
+                "cached": len(self._xcache), **{k: (round(v, 2) if isinstance(v, float) else v)
+                                                 for k, v in self.xstats.items()}}
 
     # ---------------------------------------------------------------- discovery
     def _discover(self, files):
@@ -359,10 +617,38 @@ class WeightStore:
         across an entire batch of prompts or intervention flows, then freed before the next block."""
         outer = self._held_device
         self._held_device = keep if keep is not None else ({} if outer is None else outer)
+        if outer is None:                                  # room for expert slabs kept on the device (slab_device)
+            self._held_xbytes, self._held_xbudget = 0, self._device_spare()
         try:
             yield
         finally:
             self._held_device = outer
+
+    def _device_spare(self) -> int:
+        """Bytes of device memory expert slabs may take inside one hold_device() scope: placement["held_expert_gb"],
+        default 0. Lockstep batches pool their tokens at each MoE block (model.MoEBatch), so every expert is used
+        once per block anyway; keeping slabs on the GPU would only crowd it (on Windows the driver then spills GPU
+        memory into system RAM, which is far slower)."""
+        gb = self.placement.get("held_expert_gb") if isinstance(self.placement, dict) else None
+        return int(float(gb) * 2 ** 30) if gb else 0
+
+    def slab_device(self, name: str, i: int) -> torch.Tensor:
+        """slab() moved to the compute device. Inside hold_device() (lockstep batches) the device copy is kept
+        for the rest of the block while there is room, so a batch moves each expert to the GPU once instead of
+        once per prompt."""
+        held = self._held_device
+        key = f"{name}#{i}"
+        if held is not None:
+            t = held.get(key)
+            if t is not None:
+                return t
+        t = self.slab(name, i).to(self.device, non_blocking=True)
+        if held is not None:
+            nb = t.numel() * t.element_size()
+            if self._held_xbytes + nb <= self._held_xbudget:
+                held[key] = t
+                self._held_xbytes += nb
+        return t
 
     def compact(self, name: str) -> torch.Tensor:
         """The weight in its stored dtype (e.g. bf16), CPU unless it is already resident on the device."""
@@ -376,8 +662,17 @@ class WeightStore:
         self._lora = lora_overlay
 
     def __call__(self, name: str) -> torch.Tensor:
-        if self._held_device is not None and name in self._held_device:
-            return self._held_device[name]
+        held = self._held_device
+        if held is None:
+            return self._load(name)
+        t = held.get(name)
+        if t is not None:
+            return t
+        with self._fill_lock:              # prompts of a lockstep batch run in threads: read each weight once
+            t = held.get(name)
+            return t if t is not None else self._load(name)
+
+    def _load(self, name: str) -> torch.Tensor:
         t = self._extra.get(name) if self._extra else None
         if t is None:
             t = self._resident.get(name)
@@ -388,6 +683,8 @@ class WeightStore:
                 if src not in self._index:
                     raise KeyError(f"weight '{src}' not found")
                 t = self._held[name] = self._prepare(name, self._read(src), "cpu", compact=True)
+        if t is None and self.policy == "moe_stream" and weight_class(name) == "experts":
+            t = self.slab_named(name)                     # a per-expert weight streamed through the expert cache
         if t is not None:
             if t.is_floating_point() and t.dtype != self.dtype:
                 out = t.to(self.device, self.dtype)
@@ -422,9 +719,20 @@ class WeightStore:
         return out.to(self.device, self.dtype)
 
     def describe(self) -> dict:
-        return {"policy": self.policy, "keep_layers": self.keep_layers, "total_gb": round(self.total_bytes / 2**30, 2),
-                "resident_gb": round(sum(t.numel() * t.element_size() for t in self._resident.values()) / 2**30, 2),
-                "files": len(set(self._index.values()))}
+        out = {"policy": self.policy, "keep_layers": self.keep_layers, "total_gb": round(self.total_bytes / 2**30, 2),
+               "resident_gb": round(sum(t.numel() * t.element_size() for t in self._resident.values()) / 2**30, 2),
+               "files": len(set(self._index.values()))}
+        if self.policy == "moe_stream":
+            by = {}
+            for k, tier in self.tier.items():
+                c = weight_class(k)
+                d = by.setdefault(c, {"device": 0.0, "cpu": 0.0, "disk": 0.0})
+                d[tier] += self._nbytes(self._src(k)) / 2 ** 30
+            out["tiers"] = {c: {t: round(v, 2) for t, v in d.items() if v} for c, d in by.items()}
+            out["gpu_gb"] = round(sum(t.numel() * t.element_size() for t in self._resident.values()
+                                      if t.device.type != "cpu") / 2 ** 30, 2)
+            out["cache"] = self.cache_info()
+        return out
 
 
 def read_json(path: Path) -> dict:
